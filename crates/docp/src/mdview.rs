@@ -4,12 +4,15 @@
 use crate::caps::Caps;
 use crate::input::Input;
 use crate::screen::{Frame, Screen};
+use crate::search::{self, Prompt, Step};
 use crate::{clipboard, ipc, links, srcmap};
 use crossbeam_channel::{select, unbounded, Receiver, Sender};
 use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
 };
-use docmodel::{Attrs, Cell, Line, Rgb, Row, Theme};
+#[cfg(test)]
+use docmodel::Rgb;
+use docmodel::{Attrs, Cell, Line, Row, Theme};
 use notify::Watcher;
 use render_md::raster::{self, Cell as PixelCell};
 use render_md::{doc, pele, svgflat, text};
@@ -71,6 +74,22 @@ impl Selection {
     fn is_empty(&self) -> bool {
         self.anchor == self.cursor
     }
+}
+
+/// One search hit in layout coordinates.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Found {
+    row: usize,
+    from: usize,
+    to: usize,
+}
+
+struct Find {
+    query: String,
+    /// Direction of the committed search (`true` = `/`).
+    forward: bool,
+    matches: Vec<Found>,
+    current: Option<usize>,
 }
 
 struct Flat {
@@ -160,6 +179,10 @@ pub struct App {
     /// Last mouse position, so `o` can follow the link under the pointer.
     mouse: Option<Pos>,
 
+    /// Active `/` prompt (typing) and the committed search.
+    prompt: Option<Prompt>,
+    find: Option<Find>,
+
     /// Where link navigation came from: (path, top) pairs, newest last.
     history: Vec<(PathBuf, usize)>,
     /// The file `--ipc` was started for; editor sync only applies to it.
@@ -248,6 +271,8 @@ pub fn run(
         message_until: None,
         selection: None,
         mouse: None,
+        prompt: None,
+        find: None,
         history: Vec::new(),
         ipc_root: Some(path.clone()),
         watcher,
@@ -534,6 +559,9 @@ impl App {
     }
 
     fn key(&mut self, screen: &mut Screen, k: KeyEvent, repaint: &mut bool) -> bool {
+        if self.prompt.is_some() {
+            return self.prompt_key(k, repaint);
+        }
         let page = self.view_height() as isize;
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         match k.code {
@@ -541,7 +569,33 @@ impl App {
                 self.selection = None;
                 *repaint = true;
             }
-            KeyCode::Char('q') | KeyCode::Esc => return true,
+            KeyCode::Char('q') => return true,
+            // Esc backs out one level: prompt (handled above), selection,
+            // search highlight, then quit.
+            KeyCode::Esc => {
+                if self.find.is_some() {
+                    self.clear_search();
+                    *repaint = true;
+                } else {
+                    return true;
+                }
+            }
+            KeyCode::Char('/') => {
+                self.prompt = Some(Prompt::new(true));
+                *repaint = true;
+            }
+            KeyCode::Char('?') => {
+                self.prompt = Some(Prompt::new(false));
+                *repaint = true;
+            }
+            KeyCode::Char('n') if self.find.is_some() => {
+                self.advance_find(self.find.as_ref().is_some_and(|f| f.forward));
+                *repaint = true;
+            }
+            KeyCode::Char('N') if self.find.is_some() => {
+                self.advance_find(self.find.as_ref().is_some_and(|f| !f.forward));
+                *repaint = true;
+            }
             KeyCode::Char('c') if ctrl => return true,
             KeyCode::Char('y') => {
                 self.copy_selection();
@@ -582,6 +636,127 @@ impl App {
             _ => {}
         }
         false
+    }
+
+    // ---- search ----
+
+    fn prompt_key(&mut self, k: KeyEvent, repaint: &mut bool) -> bool {
+        let Some(prompt) = self.prompt.as_mut() else {
+            return false;
+        };
+        match prompt.key(k) {
+            Step::Continue => *repaint = true,
+            Step::Cancel => {
+                self.prompt = None;
+                *repaint = true;
+            }
+            Step::Submit(buf) => {
+                let forward = prompt.forward;
+                self.prompt = None;
+                match buf.or_else(|| self.find.as_ref().map(|f| f.query.clone())) {
+                    Some(needle) => self.start_search(needle, forward),
+                    None => self.flash("no previous search".into()),
+                }
+                *repaint = true;
+            }
+        }
+        false
+    }
+
+    fn start_search(&mut self, needle: String, forward: bool) {
+        self.find = Some(Find {
+            query: needle,
+            forward,
+            matches: Vec::new(),
+            current: None,
+        });
+        self.recompute_matches();
+        self.advance_find(forward);
+    }
+
+    fn clear_search(&mut self) {
+        self.find = None;
+    }
+
+    /// Re-derive hit rows after a relayout or reload. The current hit is kept
+    /// when the same `(row, column)` still matches.
+    fn recompute_matches(&mut self) {
+        let Some(find) = self.find.as_mut() else {
+            return;
+        };
+        let needle = find.query.clone();
+        let current = find
+            .current
+            .and_then(|i| find.matches.get(i))
+            .map(|m| (m.row, m.from));
+        let mut matches = Vec::new();
+        for (row, r) in self.layout.iter().enumerate() {
+            let Row::Text(line) = r else {
+                continue;
+            };
+            for (from, to) in search::find_in_line(line, &needle) {
+                matches.push(Found { row, from, to });
+            }
+        }
+        find.matches = matches;
+        find.current = current.and_then(|p| find.matches.iter().position(|m| (m.row, m.from) == p));
+    }
+
+    /// Select and jump to the next hit in `forward` direction, wrapping.
+    fn advance_find(&mut self, forward: bool) {
+        let top = self.top;
+        let Some(find) = self.find.as_mut() else {
+            return;
+        };
+        let n = find.matches.len();
+        if n == 0 {
+            let query = find.query.clone();
+            self.flash(format!("pattern not found: {query}"));
+            return;
+        }
+        let mut wrapped = false;
+        let next = match find.current {
+            Some(cur) => {
+                let next = if forward {
+                    (cur + 1) % n
+                } else {
+                    (cur + n - 1) % n
+                };
+                wrapped = (forward && next == 0) || (!forward && next == n - 1);
+                next
+            }
+            None => {
+                if forward {
+                    match find.matches.iter().position(|m| m.row >= top) {
+                        Some(i) => i,
+                        None => {
+                            wrapped = true;
+                            0
+                        }
+                    }
+                } else {
+                    match find.matches.iter().rposition(|m| m.row <= top) {
+                        Some(i) => i,
+                        None => {
+                            wrapped = true;
+                            n - 1
+                        }
+                    }
+                }
+            }
+        };
+        find.current = Some(next);
+        let row = find.matches[next].row;
+        let lead = self.view_height() / 3;
+        self.top = row.saturating_sub(lead).min(self.max_top());
+        self.follow = false;
+        if wrapped {
+            self.flash(if forward {
+                "search hit bottom, continuing at top".into()
+            } else {
+                "search hit top, continuing at bottom".into()
+            });
+        }
     }
 
     fn scroll(&mut self, by: isize, repaint: &mut bool) {
@@ -1036,6 +1211,7 @@ impl App {
             kgp::delete(&mut self.out, id);
         }
         self.stale = new_stale;
+        self.recompute_matches();
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1477,6 +1653,9 @@ impl App {
         let width = self.content_width();
         let selection = self.selection;
         let sel_bg = Theme::mix(self.theme.bg, self.theme.accent(), 0.30);
+        let hit_bg = Theme::mix(self.theme.bg, self.theme.yellow(), 0.32);
+        let cur_bg = Theme::mix(self.theme.bg, self.theme.yellow(), 0.62);
+        let find = self.find.as_ref();
         let now = Instant::now();
         let mut rows = Vec::with_capacity(h);
         for y in 0..h {
@@ -1505,10 +1684,20 @@ impl App {
                 }
                 match row {
                     Row::Text(line) => {
-                        match selection.and_then(|s| s.range_on(self.top + y, width)) {
-                            Some((from, to)) => selection_line(line, from, to, width, sel_bg)
-                                .encode_into(&mut s, width),
-                            None => line.encode_into(&mut s, width),
+                        let sel = selection.and_then(|s| s.range_on(self.top + y, width));
+                        let mut hits = Vec::new();
+                        if let Some(f) = find {
+                            for (i, m) in f.matches.iter().enumerate() {
+                                if m.row == self.top + y {
+                                    hits.push((m.from, m.to, Some(i) == f.current));
+                                }
+                            }
+                        }
+                        if sel.is_some() || !hits.is_empty() {
+                            search::painted_line(line, width, sel, &hits, sel_bg, hit_bg, cur_bg)
+                                .encode_into(&mut s, width);
+                        } else {
+                            line.encode_into(&mut s, width);
                         }
                     }
                     Row::Image { id, row, cols } => {
@@ -1535,9 +1724,18 @@ impl App {
         if let Some(l) = self.latency {
             right.push_str(&format!(" · {:.1}ms", l.as_secs_f64() * 1000.0));
         }
-        let left = match &self.message {
-            Some(m) => format!("{} · {m}", self.name),
-            None => self.name.clone(),
+        if let Some(f) = &self.find {
+            let cur = f.current.map(|i| i + 1).unwrap_or(0);
+            let mark = if f.forward { '/' } else { '?' };
+            right.push_str(&format!(" · {mark}{} {cur}/{}", f.query, f.matches.len()));
+        }
+        let left = if let Some(p) = &self.prompt {
+            format!("{} {}", self.name, p.label())
+        } else {
+            match &self.message {
+                Some(m) => format!("{} · {m}", self.name),
+                None => self.name.clone(),
+            }
         };
         screen.paint(
             &Frame {
@@ -1614,56 +1812,9 @@ fn text_between(line: &Line, from: usize, to: usize) -> String {
 /// `line` with display columns `[from, to)` painted in `bg`. Trailing blank
 /// cells inside the range are included so multi-line selections read as one
 /// block instead of ragged text lines.
+#[cfg(test)]
 fn selection_line(line: &Line, from: usize, to: usize, width: usize, bg: Rgb) -> Line {
-    let mut cells: Vec<Cell> = Vec::new();
-    let mut col = 0usize;
-    for cell in &line.cells {
-        let mut part = String::new();
-        let mut part_sel = false;
-        for ch in cell.text.chars() {
-            let width = docmodel::char_cols(ch);
-            let sel = col >= from && col < to;
-            if part.is_empty() {
-                part_sel = sel;
-            } else if sel != part_sel {
-                cells.push(tinted(std::mem::take(&mut part), cell, part_sel, bg));
-                part_sel = sel;
-            }
-            part.push(ch);
-            col += width;
-        }
-        if !part.is_empty() {
-            cells.push(tinted(part, cell, part_sel, bg));
-        }
-    }
-    let pad_end = to.min(width);
-    let pad_start = col.max(from);
-    if pad_end > pad_start {
-        cells.push(Cell {
-            text: " ".repeat(pad_end - pad_start),
-            attrs: Attrs {
-                bg: Some(bg),
-                ..Default::default()
-            },
-            url: None,
-        });
-    }
-    Line {
-        cells,
-        fill: line.fill,
-    }
-}
-
-fn tinted(text: String, cell: &Cell, selected: bool, bg: Rgb) -> Cell {
-    let mut attrs = cell.attrs;
-    if selected {
-        attrs.bg = Some(bg);
-    }
-    Cell {
-        text,
-        attrs,
-        url: cell.url.clone(),
-    }
+    search::painted_line(line, width, Some((from, to)), &[], bg, bg, bg)
 }
 
 #[cfg(test)]
@@ -1782,6 +1933,8 @@ mod tests {
             message_until: None,
             selection: None,
             mouse: None,
+            prompt: None,
+            find: None,
             history: Vec::new(),
             ipc_root: None,
             watcher,
@@ -1797,6 +1950,93 @@ mod tests {
             last_emit: None,
             out: Vec::new(),
         }
+    }
+
+    fn search_layout(needles: &[usize]) -> Vec<Row> {
+        (0..10)
+            .map(|i| {
+                Row::Text(line(if needles.contains(&i) {
+                    "needle here"
+                } else {
+                    "haystack"
+                }))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn search_jumps_forward_through_hits_and_wraps() {
+        let mut app = test_app();
+        app.rows = 4; // 3 body rows
+        app.layout = search_layout(&[1, 5, 8]);
+        app.start_search("needle".into(), true);
+        let find = app.find.as_ref().unwrap();
+        assert_eq!(find.matches.len(), 3);
+        assert_eq!(find.current, Some(0));
+        assert_eq!(app.top, 0);
+
+        app.advance_find(true);
+        assert_eq!(app.find.as_ref().unwrap().current, Some(1));
+        assert_eq!(app.top, 4);
+
+        app.advance_find(true);
+        assert_eq!(app.find.as_ref().unwrap().current, Some(2));
+        assert_eq!(app.top, 7);
+
+        app.advance_find(true);
+        assert_eq!(app.find.as_ref().unwrap().current, Some(0));
+        assert!(app
+            .message
+            .as_deref()
+            .unwrap_or_default()
+            .contains("bottom"));
+    }
+
+    #[test]
+    fn search_backward_starts_at_or_before_the_top_and_wraps() {
+        let mut app = test_app();
+        app.rows = 4;
+        app.layout = search_layout(&[1, 5, 8]);
+        app.top = 7;
+        app.start_search("needle".into(), false);
+        assert_eq!(app.find.as_ref().unwrap().current, Some(1));
+        assert_eq!(app.top, 4);
+
+        app.advance_find(false);
+        assert_eq!(app.find.as_ref().unwrap().current, Some(0));
+        assert_eq!(app.top, 0);
+
+        app.advance_find(false);
+        assert_eq!(app.find.as_ref().unwrap().current, Some(2));
+        assert!(app.message.as_deref().unwrap_or_default().contains("top"));
+    }
+
+    #[test]
+    fn relayout_keeps_the_current_hit_when_it_still_matches() {
+        let mut app = test_app();
+        app.rows = 4;
+        app.layout = search_layout(&[1, 5, 8]);
+        app.start_search("needle".into(), true);
+        app.advance_find(true);
+        assert_eq!(app.find.as_ref().unwrap().current, Some(1));
+
+        app.layout = search_layout(&[1, 4, 5, 8]);
+        app.recompute_matches();
+        let find = app.find.as_ref().unwrap();
+        assert_eq!(find.matches.len(), 4);
+        assert_eq!(find.current, Some(2)); // row 5, now the third hit
+    }
+
+    #[test]
+    fn empty_search_results_flash_pattern_not_found() {
+        let mut app = test_app();
+        app.layout = search_layout(&[]);
+        app.start_search("needle".into(), true);
+        assert!(app
+            .message
+            .as_deref()
+            .unwrap_or_default()
+            .contains("pattern not found"));
     }
 
     #[test]

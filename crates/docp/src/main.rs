@@ -9,6 +9,7 @@ mod links;
 mod mdview;
 mod pagedview;
 mod screen;
+mod search;
 mod srcmap;
 
 use anyhow::{bail, Context, Result};

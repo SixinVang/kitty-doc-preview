@@ -16,7 +16,7 @@ fn main() -> Result<()> {
     let size = pdf.meta().sizes[page];
     let w = (size.0 * scale).round() as u32;
     let x0 = num(7, 0.0) as u32;
-    let img = pdf.render_band(page, scale, x0, y0, w, h)?;
+    let img = pdf.render_band(page, scale, x0, y0, w, h, &[])?;
     img.save(&a[2])?;
     println!(
         "{} pages, page {} {:.0}x{:.0}pt -> {}x{}",

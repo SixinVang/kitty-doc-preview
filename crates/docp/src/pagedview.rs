@@ -11,12 +11,13 @@
 use crate::caps::Caps;
 use crate::input::Input;
 use crate::screen::{Frame, Screen};
+use crate::search::{Prompt, Step};
 use anyhow::{bail, Context, Result};
 use crossbeam_channel::{select, unbounded, Receiver, Sender};
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind};
 use docmodel::{Attrs, Theme};
 use notify::Watcher;
-use render_pdf::{Meta, Pdf};
+use render_pdf::{Hit, Meta, Pdf};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -65,6 +66,9 @@ struct TileKey {
     /// Document generation; bumps on reload so tiles from the old file are
     /// never shown against the new one.
     gen: u64,
+    /// Highlight generation; bumps when search hits or the current hit
+    /// change, because highlights are baked into the rasterised tile.
+    hgen: u64,
 }
 
 struct Tile {
@@ -96,6 +100,11 @@ enum Req {
         y0: u32,
         w: u32,
         h: u32,
+        hits: Vec<(Hit, bool)>,
+    },
+    Search {
+        seq: u64,
+        needle: String,
     },
 }
 
@@ -108,6 +117,10 @@ enum Rep {
         key: TileKey,
         result: Result<Vec<u8>, String>,
         ms: f32,
+    },
+    Searched {
+        seq: u64,
+        result: Result<Vec<(usize, Hit)>, String>,
     },
 }
 
@@ -134,17 +147,25 @@ fn worker(rx: Receiver<Req>, tx: Sender<Rep>) {
                 y0,
                 w,
                 h,
+                hits,
             } => {
                 let start = Instant::now();
                 let result = match pdf.as_mut() {
                     Some(p) => p
-                        .render_band(page, scale, x0, y0, w, h)
+                        .render_band(page, scale, x0, y0, w, h, &hits)
                         .and_then(|img| render_img::encode_png(&img)),
                     None => Err(anyhow::anyhow!("document is not open")),
                 }
                 .map_err(|e| format!("{e:#}"));
                 let ms = start.elapsed().as_secs_f32() * 1000.0;
                 let _ = tx.send(Rep::Tile { key, result, ms });
+            }
+            Req::Search { seq, needle } => {
+                let result = match pdf.as_mut() {
+                    Some(p) => p.search(&needle).map_err(|e| format!("{e:#}")),
+                    None => Err("document is not open".to_string()),
+                };
+                let _ = tx.send(Rep::Searched { seq, result });
             }
         }
     }
@@ -209,6 +230,15 @@ pub fn run(path: &Path, mut caps: Caps, theme: Theme, start_page: Option<usize>)
         latency: None,
         last_ms: None,
         message: None,
+        prompt: None,
+        query: None,
+        last_query: None,
+        dir_forward: true,
+        hits: Vec::new(),
+        current_hit: None,
+        search_seq: 0,
+        search_pending: None,
+        hgen: 0,
         out: Vec::new(),
     };
     app.layout();
@@ -298,6 +328,19 @@ struct App {
     latency: Option<Duration>,
     last_ms: Option<f32>,
     message: Option<String>,
+
+    /// Active `/` prompt (typing) and the committed search.
+    prompt: Option<Prompt>,
+    query: Option<String>,
+    last_query: Option<String>,
+    /// Direction of the last committed search: `true` = forward (`/`).
+    dir_forward: bool,
+    hits: Vec<(usize, Hit)>,
+    current_hit: Option<usize>,
+    search_seq: u64,
+    search_pending: Option<u64>,
+    /// Bumped whenever the highlights baked into tiles become stale.
+    hgen: u64,
     out: Vec<u8>,
 }
 
@@ -463,6 +506,7 @@ impl App {
             cell_h: self.cell.1,
             x: self.x_off(),
             gen: self.gen,
+            hgen: self.hgen,
         }
     }
 
@@ -561,6 +605,9 @@ impl App {
     }
 
     fn key(&mut self, screen: &mut Screen, k: KeyEvent, repaint: &mut bool) -> bool {
+        if self.prompt.is_some() {
+            return self.prompt_key(k, repaint);
+        }
         if let Some(path) = std::env::var_os("DOCP_TRACE") {
             use std::io::Write as _;
             if let Ok(mut f) = std::fs::OpenOptions::new()
@@ -575,7 +622,33 @@ impl App {
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         let alt = k.modifiers.contains(KeyModifiers::ALT);
         match k.code {
-            KeyCode::Char('q') | KeyCode::Esc => return true,
+            // `q` always quits; Esc first backs out of an active search so
+            // its highlight can be dismissed without leaving.
+            KeyCode::Char('q') => return true,
+            KeyCode::Esc => {
+                if self.query.is_some() {
+                    self.clear_search();
+                    *repaint = true;
+                } else {
+                    return true;
+                }
+            }
+            KeyCode::Char('/') => {
+                self.prompt = Some(Prompt::new(true));
+                *repaint = true;
+            }
+            KeyCode::Char('?') => {
+                self.prompt = Some(Prompt::new(false));
+                *repaint = true;
+            }
+            KeyCode::Char('n') if self.query.is_some() => {
+                self.advance_hit(self.dir_forward);
+                *repaint = true;
+            }
+            KeyCode::Char('N') if self.query.is_some() => {
+                self.advance_hit(!self.dir_forward);
+                *repaint = true;
+            }
             KeyCode::Char('c') if ctrl => return true,
             // Option+J/K: terminals without the kitty keyboard protocol report
             // the composed macOS (US) characters with no modifier, so match
@@ -634,6 +707,155 @@ impl App {
             _ => {}
         }
         false
+    }
+
+    // ---- search ----
+
+    fn prompt_key(&mut self, k: KeyEvent, repaint: &mut bool) -> bool {
+        let Some(prompt) = self.prompt.as_mut() else {
+            return false;
+        };
+        match prompt.key(k) {
+            Step::Continue => *repaint = true,
+            Step::Cancel => {
+                self.prompt = None;
+                *repaint = true;
+            }
+            Step::Submit(buf) => {
+                let forward = prompt.forward;
+                self.prompt = None;
+                match buf.or_else(|| self.last_query.clone()) {
+                    Some(needle) => self.start_search(needle, forward),
+                    None => self.message = Some("no previous search".into()),
+                }
+                *repaint = true;
+            }
+        }
+        false
+    }
+
+    /// The viewport top as `(page, y in page points)`.
+    fn top_pos(&self) -> (usize, f32) {
+        let p = self.page_at(self.top);
+        let scale = self.scale_of(p).max(0.01);
+        let in_page =
+            self.top.saturating_sub(self.starts[p]) as f32 * self.cell.1 as f32 + self.frac as f32;
+        (p, in_page / scale)
+    }
+
+    fn start_search(&mut self, needle: String, forward: bool) {
+        self.last_query = Some(needle.clone());
+        self.dir_forward = forward;
+        self.query = Some(needle.clone());
+        self.hits.clear();
+        self.current_hit = None;
+        self.search_seq += 1;
+        self.search_pending = Some(self.search_seq);
+        self.hgen += 1;
+        self.message = Some(format!("searching {needle} …"));
+        let _ = self.req_tx.send(Req::Search {
+            seq: self.search_seq,
+            needle,
+        });
+    }
+
+    fn clear_search(&mut self) {
+        self.query = None;
+        self.hits.clear();
+        self.current_hit = None;
+        self.search_pending = None;
+        self.hgen += 1;
+        self.message = None;
+    }
+
+    /// Move to the next hit in `forward` direction (wrapping), jumping there.
+    fn advance_hit(&mut self, forward: bool) {
+        if self.hits.is_empty() {
+            return;
+        }
+        let n = self.hits.len();
+        let next = match self.current_hit {
+            Some(cur) => {
+                if forward {
+                    (cur + 1) % n
+                } else {
+                    (cur + n - 1) % n
+                }
+            }
+            None => {
+                let pos = self.top_pos();
+                let key = |h: &(usize, Hit)| (h.0, h.1.y0);
+                let found = if forward {
+                    self.hits.iter().position(|h| key(h) >= pos).unwrap_or(0)
+                } else {
+                    self.hits
+                        .iter()
+                        .rposition(|h| key(h) <= pos)
+                        .unwrap_or(n - 1)
+                };
+                found
+            }
+        };
+        let wrapped = match self.current_hit {
+            Some(cur) => {
+                if forward {
+                    next == 0 && cur == n - 1
+                } else {
+                    next == n - 1 && cur == 0
+                }
+            }
+            None => false,
+        };
+        self.current_hit = Some(next);
+        self.hgen += 1;
+        self.jump_to_hit(next);
+        if wrapped {
+            self.message = Some(if forward {
+                "search hit bottom, continuing at top".into()
+            } else {
+                "search hit top, continuing at bottom".into()
+            });
+        } else {
+            self.message = None;
+        }
+    }
+
+    fn jump_to_hit(&mut self, idx: usize) {
+        let Some((page, hit)) = self.hits.get(idx).copied() else {
+            return;
+        };
+        let ch = self.cell.1.max(1) as u64;
+        let scale = self.scale_of(page);
+        let y_px = (hit.y0.max(0.0) * scale).round().max(0.0) as u64;
+        let lead = self.view_height() as u64 * ch / 3;
+        let page_px = self.starts[page] as u64 * ch;
+        self.glide = None;
+        self.follow = false;
+        self.set_scroll_px(page_px.saturating_add(y_px).saturating_sub(lead));
+
+        // A zoomed page may show only a slice horizontally; bring the hit
+        // into view instead of leaving the jump vertically correct but
+        // visually empty.
+        let full = self.px_w() as f32 * ZOOMS[self.zoom];
+        let margin = self.cell.0 as f32 * 2.0;
+        let hx0 = hit.x0 * scale;
+        let hx1 = hit.x1 * scale;
+        let view_x0 = self.x_frac * full;
+        let view_x1 = view_x0 + self.px_w() as f32;
+        if hx0 < view_x0 + margin || hx1 > view_x1 - margin {
+            self.x_frac = ((hx0 + hx1) / 2.0 - self.px_w() as f32 / 2.0) / full.max(1.0);
+            self.clamp_x();
+        }
+    }
+
+    /// Hits on one page, flagged when they are the current match.
+    fn hits_on(&self, page: usize) -> Vec<(Hit, bool)> {
+        self.hits
+            .iter()
+            .enumerate()
+            .filter(|(_, (p, _))| *p == page)
+            .map(|(i, (_, h))| (*h, Some(i) == self.current_hit))
+            .collect()
     }
 
     fn scroll(&mut self, by: isize, animate: bool, repaint: &mut bool) {
@@ -778,14 +1000,7 @@ impl App {
         if page >= self.meta.pages || idx >= self.tiles_in_page(page) {
             return;
         }
-        let key = TileKey {
-            page: page as u32,
-            idx: idx as u32,
-            px_w: self.px_w(),
-            cell_h: self.cell.1,
-            x: self.x_off(),
-            gen: self.gen,
-        };
+        let key = self.tile_key(page, idx * TILE_ROWS);
         if self.tiles.contains_key(&key)
             || self.pending.contains(&key)
             || self.failed.contains(&key)
@@ -807,6 +1022,7 @@ impl App {
             y0,
             w: self.px_w(),
             h,
+            hits: self.hits_on(page),
         });
     }
 
@@ -864,6 +1080,7 @@ impl App {
 
     fn valid(&self, key: TileKey) -> bool {
         key.gen == self.gen
+            && key.hgen == self.hgen
             && key.px_w == self.px_w()
             && key.cell_h == self.cell.1
             && key.x == self.x_off()
@@ -887,6 +1104,10 @@ impl App {
                         self.restore(p, frac);
                         self.latency = self.edit_started.take().map(|t| t.elapsed());
                         self.message = None;
+                        if let Some(needle) = self.query.clone() {
+                            // The old hits belonged to the old document.
+                            self.start_search(needle, self.dir_forward);
+                        }
                         screen.invalidate();
                         true
                     }
@@ -942,6 +1163,30 @@ impl App {
                     }
                     Err(e) => {
                         self.failed.insert(key);
+                        self.message = Some(e);
+                        true
+                    }
+                }
+            }
+            Rep::Searched { seq, result } => {
+                if self.search_pending != Some(seq) {
+                    return false;
+                }
+                self.search_pending = None;
+                match result {
+                    Ok(hits) => {
+                        self.hits = hits;
+                        self.current_hit = None;
+                        self.hgen += 1;
+                        if self.hits.is_empty() {
+                            let q = self.query.as_deref().unwrap_or("").to_string();
+                            self.message = Some(format!("pattern not found: {q}"));
+                        } else {
+                            self.advance_hit(self.dir_forward);
+                        }
+                        true
+                    }
+                    Err(e) => {
                         self.message = Some(e);
                         true
                     }
@@ -1108,9 +1353,18 @@ impl App {
         if let Some(l) = self.latency {
             right.push_str(&format!(" · reload {:.0}ms", l.as_secs_f64() * 1000.0));
         }
-        let left = match &self.message {
-            Some(m) => format!("{} · {m}", self.name),
-            None => self.name.clone(),
+        if let Some(q) = &self.query {
+            let cur = self.current_hit.map(|i| i + 1).unwrap_or(0);
+            let mark = if self.dir_forward { '/' } else { '?' };
+            right.push_str(&format!(" · {mark}{q} {cur}/{}", self.hits.len()));
+        }
+        let left = if let Some(p) = &self.prompt {
+            format!("{} {}", self.name, p.label())
+        } else {
+            match &self.message {
+                Some(m) => format!("{} · {m}", self.name),
+                None => self.name.clone(),
+            }
         };
         screen.paint(
             &Frame {

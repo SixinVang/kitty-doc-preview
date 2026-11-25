@@ -93,14 +93,16 @@ max_width = 110              # text column clamp, in cells
 Keys: `j/k` scroll · `space/b` page · `d/u` half page · `g/G` top/bottom
 (`G` also follows the file) · `]`/`[` next/previous heading · `o` follow the
 link under the pointer · `Backspace` back to the previously opened document ·
-`r` redraw · `q` quit · mouse wheel, click a link to follow it, drag to select
-(release copies), `y` copy again, `Esc` clear selection.
+`/pattern` search forward · `?pattern` search backward · `n`/`N` next/previous
+match · `Esc` clear the search highlight · `r` redraw · `q` quit · mouse
+wheel, click a link to follow it, drag to select (release copies), `y` copy
+again, `Esc` clear selection.
 
-PDF adds: `n/p` (or `]`/`[`) next/previous page · `1`–`9` jump to 10 %…90 % ·
-`z`/`Z` zoom in/out (re-rasterised, never upscaled) · `h/l` pan when zoomed ·
-`Option+J/K` instant 5-row jumps (the old non-animated feel) · `r` reopen.
-Scroll with `j/k`/wheel is pixel-smooth. Page number sits in the left gutter
-and in the status bar.
+PDF adds: `n/p` (or `]`/`[`) next/previous page when no search is active ·
+`1`–`9` jump to 10 %…90 % · `z`/`Z` zoom in/out (re-rasterised, never
+upscaled) · `h/l` pan when zoomed · `Option+J/K` instant 5-row jumps (the old
+non-animated feel) · `r` reopen. Scroll with `j/k`/wheel is pixel-smooth. Page
+number sits in the left gutter and in the status bar.
 
 ## What it does
 
@@ -125,6 +127,12 @@ and in the status bar.
   a compact properties card instead of leaking into the body: nested keys are
   flattened to `author.name`, lists join into one line, block scalars wrap
   under the key column, and malformed YAML falls back to a highlighted block.
+- **Vim-style search.** `/` searches forward and `?` backward; `n`/`N` repeat
+  in the same or opposite direction and wrap around the document. Matching is
+  smartcase (case-insensitive until the pattern contains an uppercase letter)
+  and CJK-aware. Markdown hits are highlighted in the text grid; PDF hits are
+  extracted by MuPDF and tinted into the rasterised tiles, then the view jumps
+  to the page and position of each hit (panning when zoomed).
 - **Mouse selection with copy.** Drag over the terminal text to select it; the
   highlight follows the document when you scroll, releasing the mouse copies
   through OSC 52 (plus a local `pbcopy`/`wl-copy`/`xclip` helper), and `y`
