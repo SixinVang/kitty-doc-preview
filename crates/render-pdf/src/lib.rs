@@ -20,6 +20,36 @@ pub struct Hit {
     pub y1: f32,
 }
 
+/// One highlighted text run. Agent marks carry their own tint colour and
+/// alpha; search marks use the built-in yellow pair (the current hit stronger).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Mark {
+    pub hit: Hit,
+    pub current: bool,
+    /// `Some((r, g, b, alpha))` washes the run with this colour.
+    pub tint: Option<([u8; 3], f32)>,
+}
+
+impl Mark {
+    pub fn search(hit: Hit, current: bool) -> Mark {
+        Mark {
+            hit,
+            current,
+            tint: None,
+        }
+    }
+
+    /// A subtle wash: callers keep `alpha` low (≈0.05–0.45) so the text
+    /// underneath stays readable.
+    pub fn tint(hit: Hit, color: [u8; 3], alpha: f32) -> Mark {
+        Mark {
+            hit,
+            current: false,
+            tint: Some((color, alpha.clamp(0.0, 1.0))),
+        }
+    }
+}
+
 /// Page sizes in PostScript points (1/72 inch), in page order.
 #[derive(Clone, Debug, Default)]
 pub struct Meta {
@@ -80,7 +110,7 @@ impl Pdf {
         y0: u32,
         w: u32,
         h: u32,
-        hits: &[(Hit, bool)],
+        marks: &[Mark],
     ) -> Result<RgbaImage> {
         if page >= self.meta.pages {
             bail!("page {} out of range", page + 1);
@@ -133,7 +163,7 @@ impl Pdf {
                 dp[2] = sp[2];
             }
         }
-        blend_hits(&mut rgba, w, h, bounds, scale, x0, y0, hits);
+        blend_marks(&mut rgba, w, h, bounds, scale, x0, y0, marks);
         RgbaImage::from_raw(w, h, rgba).ok_or_else(|| anyhow!("rgba buffer size mismatch"))
     }
 
@@ -184,7 +214,7 @@ impl Pdf {
 /// Tint the pixels covered by search hits. The band is a window into the
 /// scaled page, so page points map through the same transform as rendering.
 #[allow(clippy::too_many_arguments)]
-fn blend_hits(
+fn blend_marks(
     rgba: &mut [u8],
     w: u32,
     h: u32,
@@ -192,9 +222,10 @@ fn blend_hits(
     scale: f32,
     x0: u32,
     y0: u32,
-    hits: &[(Hit, bool)],
+    marks: &[Mark],
 ) {
-    for (hit, current) in hits {
+    for mark in marks {
+        let hit = &mark.hit;
         let px0 = ((hit.x0 - bounds.x0) * scale - x0 as f32).floor();
         let py0 = ((hit.y0 - bounds.y0) * scale - y0 as f32).floor();
         let px1 = ((hit.x1 - bounds.x0) * scale - x0 as f32).ceil();
@@ -206,12 +237,13 @@ fn blend_hits(
         if px0 >= px1 || py0 >= py1 {
             continue;
         }
-        // Yellow marks every hit; the current one is warmer and stronger so
-        // `n` visibly moves through the document.
-        let (r, g, b, a) = if *current {
-            (255.0, 150.0, 40.0, 0.42)
-        } else {
-            (255.0, 224.0, 70.0, 0.26)
+        // Agent marks are a low-alpha wash in their own colour. Search marks
+        // are yellow, with the current hit warmer and stronger so `n` visibly
+        // moves through the document.
+        let (r, g, b, a) = match mark.tint {
+            Some((c, alpha)) => (c[0] as f32, c[1] as f32, c[2] as f32, alpha),
+            None if mark.current => (255.0, 150.0, 40.0, 0.42),
+            None => (255.0, 224.0, 70.0, 0.26),
         };
         for py in py0..py1 {
             for px in px0..px1 {

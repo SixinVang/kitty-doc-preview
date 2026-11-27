@@ -3,16 +3,15 @@
 
 use crate::caps::Caps;
 use crate::input::Input;
+use crate::ipc::{self, Case, Command, Goto, Role};
 use crate::screen::{Frame, Screen};
 use crate::search::{self, Prompt, Step};
-use crate::{clipboard, ipc, links, srcmap};
+use crate::{clipboard, links, srcmap};
 use crossbeam_channel::{select, unbounded, Receiver, Sender};
 use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
 };
-#[cfg(test)]
-use docmodel::Rgb;
-use docmodel::{Attrs, Cell, Line, Row, Theme};
+use docmodel::{Attrs, Cell, Line, Rgb, Row, Theme};
 use notify::Watcher;
 use render_md::raster::{self, Cell as PixelCell};
 use render_md::{doc, pele, svgflat, text};
@@ -88,8 +87,19 @@ struct Find {
     query: String,
     /// Direction of the committed search (`true` = `/`).
     forward: bool,
+    case: Case,
     matches: Vec<Found>,
     current: Option<usize>,
+}
+
+/// A phrase the agent (or the CLI) asked to tint. Rendered as a wash over the
+/// text background, so the text itself keeps its own colours.
+struct Anno {
+    text: String,
+    case: Case,
+    color: Rgb,
+    alpha: f32,
+    matches: Vec<Found>,
 }
 
 struct Flat {
@@ -194,9 +204,14 @@ pub struct App {
 
     /// Editor sync: byte↔line map of the last parse.
     lines: srcmap::LineMap,
-    ipc: Option<ipc::Ipc>,
-    /// Keeps the channel open when no editor socket was requested.
+    /// Editor-sync and/or agent-control servers.
+    servers: Vec<ipc::Ipc>,
+    /// Keeps the event channel open when no socket was requested.
     ipc_idle: Option<Sender<ipc::Event>>,
+    /// Agent-requested tinted phrases, drawn under the search highlight.
+    annos: Vec<Anno>,
+    /// A control client asked for a reload; the event loop owns the screen.
+    want_reload: bool,
     /// The top row was set by the editor; do not echo it back.
     ipc_scroll: bool,
     /// The top changed locally and owes the editor a `top` message.
@@ -209,13 +224,21 @@ pub struct App {
     out: Vec<u8>,
 }
 
-pub fn run(
-    path: &Path,
-    mut caps: Caps,
-    theme: Theme,
-    max_width: usize,
-    ipc_path: Option<&Path>,
-) -> anyhow::Result<()> {
+/// Interaction options parsed from the CLI.
+pub struct Options<'a> {
+    pub max_width: usize,
+    /// Source line to scroll to on open (1-based).
+    pub line: Option<usize>,
+    /// Phrase to tint on open.
+    pub highlight: Option<&'a str>,
+    /// Editor scroll-sync socket (Neovim).
+    pub ipc: Option<&'a Path>,
+    /// Agent control socket (`docp ctl`).
+    pub control: Option<&'a Path>,
+}
+
+pub fn run(path: &Path, mut caps: Caps, theme: Theme, opts: Options<'_>) -> anyhow::Result<()> {
+    let max_width = opts.max_width;
     crate::caps::settle(&mut caps);
     // The embedded syntax dump is ~1.4 MB compressed; decompress it off the
     // main thread so the first visible code block does not stall frame one.
@@ -278,8 +301,10 @@ pub fn run(
         watcher,
         watched_dir: PathBuf::new(),
         lines: srcmap::LineMap::default(),
-        ipc: None,
+        servers: Vec::new(),
         ipc_idle: None,
+        annos: Vec::new(),
+        want_reload: false,
         ipc_scroll: false,
         top_dirty: false,
         seen_top: 0,
@@ -289,20 +314,20 @@ pub fn run(
         out: Vec::new(),
     };
 
-    let (ipc_rx, ipc_idle) = match ipc_path {
-        Some(sock) => {
-            let (server, rx) = ipc::Ipc::listen(sock)?;
-            app.ipc = Some(server);
-            (rx, None)
-        }
-        None => {
-            // Keep a sender alive so `select!` never observes a disconnected
-            // receiver and spins.
-            let (tx, rx) = unbounded();
-            (rx, Some(tx))
-        }
-    };
-    app.ipc_idle = ipc_idle;
+    // Both sockets feed one channel; the role tag decides whether a message is
+    // editor scroll sync or an agent command.
+    let (ipc_tx, ipc_rx) = unbounded();
+    if let Some(sock) = opts.ipc {
+        app.servers
+            .push(ipc::Ipc::listen(sock, Role::Editor, ipc_tx.clone())?);
+    }
+    if let Some(sock) = opts.control {
+        app.servers
+            .push(ipc::Ipc::listen(sock, Role::Control, ipc_tx.clone())?);
+    }
+    // Keep a sender alive so `select!` never observes a disconnected receiver
+    // and spins when no socket was requested.
+    app.ipc_idle = Some(ipc_tx);
 
     crate::screen::enter()?;
     let prev_hook = std::panic::take_hook();
@@ -320,6 +345,12 @@ pub fn run(
     app.watch_dir(path.parent());
 
     app.reload(&mut screen);
+    if let Some(line) = opts.line {
+        app.goto_line(line);
+    }
+    if let Some(text) = opts.highlight {
+        app.set_highlights(vec![ipc::Mark::new(text)]);
+    }
     let result = app.event_loop(&mut screen, &input, fs_rx, pele_rx, done_rx, ipc_rx);
     app.cleanup();
     crate::screen::leave();
@@ -395,6 +426,12 @@ impl App {
             }
             if quit {
                 return Ok(());
+            }
+
+            if self.want_reload {
+                self.want_reload = false;
+                self.reload(screen);
+                relayout = true;
             }
 
             let now = Instant::now();
@@ -667,6 +704,7 @@ impl App {
         self.find = Some(Find {
             query: needle,
             forward,
+            case: Case::Smart,
             matches: Vec::new(),
             current: None,
         });
@@ -694,7 +732,7 @@ impl App {
             let Row::Text(line) = r else {
                 continue;
             };
-            for (from, to) in search::find_in_line(line, &needle) {
+            for (from, to) in search::find_in_line_case(line, &needle, find.case) {
                 matches.push(Found { row, from, to });
             }
         }
@@ -1212,6 +1250,7 @@ impl App {
         }
         self.stale = new_stale;
         self.recompute_matches();
+        self.recompute_annos();
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1558,25 +1597,18 @@ impl App {
 
     fn on_ipc(&mut self, ev: ipc::Event, repaint: &mut bool) {
         match ev {
-            ipc::Event::Connected => {
-                if let Some(ipc) = &self.ipc {
-                    ipc.send_ready();
+            ipc::Event::Connected { id, role } => {
+                if let Some(server) = self.server(role) {
+                    server.send_ready(id);
                 }
                 // A new editor session has not agreed on a position yet.
                 self.emitted = None;
                 self.emit_at = None;
             }
-            ipc::Event::Sync { line } => {
-                if self.ipc_root.as_ref() == Some(&self.path) {
-                    *repaint |= self.apply_sync(line);
-                }
+            ipc::Event::Command { id, role, cmd } => {
+                self.on_command(id, role, cmd, repaint);
             }
-            ipc::Event::Close | ipc::Event::Disconnected => {
-                if matches!(ev, ipc::Event::Close) {
-                    if let Some(ipc) = &self.ipc {
-                        ipc.disconnect();
-                    }
-                }
+            ipc::Event::Disconnected { .. } => {
                 self.emitted = None;
                 self.emit_at = None;
             }
@@ -1585,8 +1617,84 @@ impl App {
         self.seen_top = self.top;
     }
 
-    /// Jump to the block containing an editor line. Returns true on a change.
-    fn apply_sync(&mut self, line: usize) -> bool {
+    fn server(&self, role: Role) -> Option<&ipc::Ipc> {
+        self.servers.iter().find(|s| s.role() == role)
+    }
+
+    fn on_command(&mut self, id: ipc::ClientId, role: Role, cmd: Command, repaint: &mut bool) {
+        match cmd {
+            Command::Sync { line } => {
+                if role == Role::Editor && self.ipc_root.as_ref() == Some(&self.path) {
+                    *repaint |= self.apply_sync(line);
+                }
+            }
+            Command::Goto(Goto::Line { line }) => {
+                *repaint |= self.goto_line(line);
+                let ack = serde_json::json!({
+                    "line": self.top_line(),
+                    "row": self.top + 1,
+                });
+                if let Some(server) = self.server(role) {
+                    server.send_ack(id, "goto", ack);
+                }
+            }
+            Command::Goto(Goto::Page { .. }) => {
+                if let Some(server) = self.server(role) {
+                    server.send_error(
+                        id,
+                        "goto page is only supported for PDF documents; use goto line",
+                    );
+                }
+            }
+            Command::Highlight { marks, jump } => {
+                self.set_highlights(marks);
+                if jump {
+                    self.jump_to_highlight();
+                }
+                *repaint = true;
+                let hits: usize = self.annos.iter().map(|a| a.matches.len()).sum();
+                let ack = serde_json::json!({
+                    "hits": hits,
+                    "marks": self.annos.len(),
+                });
+                if let Some(server) = self.server(role) {
+                    server.send_ack(id, "highlight", ack);
+                }
+            }
+            Command::Clear => {
+                let had = self.find.is_some() || !self.annos.is_empty();
+                self.clear_search();
+                self.annos.clear();
+                *repaint |= had;
+                if let Some(server) = self.server(role) {
+                    server.send_ack(id, "clear", serde_json::json!({}));
+                }
+            }
+            Command::State => {
+                let state = self.state();
+                if let Some(server) = self.server(role) {
+                    server.send_state(id, state);
+                }
+            }
+            Command::Reload => {
+                self.want_reload = true;
+                if let Some(server) = self.server(role) {
+                    server.send_ack(id, "reload", serde_json::json!({}));
+                }
+            }
+            Command::Close => {
+                if role == Role::Editor {
+                    if let Some(server) = self.server(role) {
+                        server.disconnect(id);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Scroll to the block containing `line` (1-based). Block granularity is
+    /// the same approximation the editor sync uses.
+    fn goto_line(&mut self, line: usize) -> bool {
         if self.doc.blocks.is_empty() {
             return false;
         }
@@ -1604,6 +1712,83 @@ impl App {
         let changed = row != self.top;
         self.top = row;
         self.follow = false;
+        changed
+    }
+
+    fn set_highlights(&mut self, marks: Vec<ipc::Mark>) {
+        let accent = self.theme.accent();
+        self.annos = marks
+            .into_iter()
+            .map(|m| Anno {
+                color: m.tint(accent),
+                text: m.text,
+                case: m.case,
+                alpha: m.alpha,
+                matches: Vec::new(),
+            })
+            .collect();
+        self.recompute_annos();
+    }
+
+    fn recompute_annos(&mut self) {
+        for anno in &mut self.annos {
+            anno.matches.clear();
+            for (row, r) in self.layout.iter().enumerate() {
+                let Row::Text(line) = r else {
+                    continue;
+                };
+                for (from, to) in search::find_in_line_case(line, &anno.text, anno.case) {
+                    anno.matches.push(Found { row, from, to });
+                }
+            }
+        }
+    }
+
+    /// Move to the first annotated match, keeping a third of a screen of lead.
+    fn jump_to_highlight(&mut self) {
+        let Some(row) = self
+            .annos
+            .iter()
+            .find_map(|a| a.matches.first().map(|m| m.row))
+        else {
+            return;
+        };
+        let lead = self.view_height() / 3;
+        self.top = row.saturating_sub(lead).min(self.max_top());
+        self.follow = false;
+    }
+
+    fn state(&self) -> serde_json::Value {
+        let total = self.layout.len().max(1);
+        let percent = if self.layout.len() <= self.view_height() {
+            100
+        } else {
+            (self.top + self.view_height()).min(total) * 100 / total
+        };
+        serde_json::json!({
+            "v": ipc::V,
+            "type": "state",
+            "kind": "markdown",
+            "file": self.path.display().to_string(),
+            "line": self.top_line(),
+            "row": self.top + 1,
+            "rows": self.layout.len(),
+            "view": self.view_height(),
+            "percent": percent,
+            "query": self.find.as_ref().map(|f| f.query.clone()),
+            "hits": self.find.as_ref().map(|f| f.matches.len()).unwrap_or(0),
+            "highlights": self.annos.iter().map(|a| serde_json::json!({
+                "text": a.text,
+                "color": a.color.hex(),
+                "alpha": a.alpha,
+                "hits": a.matches.len(),
+            })).collect::<Vec<_>>(),
+        })
+    }
+
+    /// Jump to the block containing an editor line. Returns true on a change.
+    fn apply_sync(&mut self, line: usize) -> bool {
+        let changed = self.goto_line(line);
         // The editor drove this scroll; never echo it back.
         self.ipc_scroll = true;
         self.top_dirty = false;
@@ -1620,7 +1805,10 @@ impl App {
             self.top_dirty = false;
             return;
         }
-        if self.ipc.is_none() || self.ipc_scroll || !self.top_dirty {
+        if !self.servers.iter().any(|s| s.role() == Role::Editor)
+            || self.ipc_scroll
+            || !self.top_dirty
+        {
             return;
         }
         let line = self.top_line();
@@ -1637,8 +1825,8 @@ impl App {
             }
         }
         let block = self.block_at(self.top.min(self.layout.len().saturating_sub(1)));
-        if let Some(ipc) = &self.ipc {
-            ipc.send_top(line, block + 1);
+        for server in self.servers.iter().filter(|s| s.role() == Role::Editor) {
+            server.send_top(line, block + 1);
         }
         self.emitted = Some(line);
         self.last_emit = Some(now);
@@ -1656,6 +1844,7 @@ impl App {
         let hit_bg = Theme::mix(self.theme.bg, self.theme.yellow(), 0.32);
         let cur_bg = Theme::mix(self.theme.bg, self.theme.yellow(), 0.62);
         let find = self.find.as_ref();
+        let annos = &self.annos;
         let now = Instant::now();
         let mut rows = Vec::with_capacity(h);
         for y in 0..h {
@@ -1693,9 +1882,20 @@ impl App {
                                 }
                             }
                         }
-                        if sel.is_some() || !hits.is_empty() {
-                            search::painted_line(line, width, sel, &hits, sel_bg, hit_bg, cur_bg)
-                                .encode_into(&mut s, width);
+                        let mut marks = Vec::new();
+                        for a in annos {
+                            let bg = self.theme.bg.mix(a.color, a.alpha);
+                            for m in &a.matches {
+                                if m.row == self.top + y {
+                                    marks.push((m.from, m.to, bg));
+                                }
+                            }
+                        }
+                        if sel.is_some() || !hits.is_empty() || !marks.is_empty() {
+                            search::painted_line(
+                                line, width, sel, &hits, &marks, sel_bg, hit_bg, cur_bg,
+                            )
+                            .encode_into(&mut s, width);
                         } else {
                             line.encode_into(&mut s, width);
                         }
@@ -1814,7 +2014,7 @@ fn text_between(line: &Line, from: usize, to: usize) -> String {
 /// block instead of ragged text lines.
 #[cfg(test)]
 fn selection_line(line: &Line, from: usize, to: usize, width: usize, bg: Rgb) -> Line {
-    search::painted_line(line, width, Some((from, to)), &[], bg, bg, bg)
+    search::painted_line(line, width, Some((from, to)), &[], &[], bg, bg, bg)
 }
 
 #[cfg(test)]
@@ -1940,8 +2140,10 @@ mod tests {
             watcher,
             watched_dir: PathBuf::new(),
             lines: srcmap::LineMap::default(),
-            ipc: None,
+            servers: Vec::new(),
             ipc_idle: None,
+            annos: Vec::new(),
+            want_reload: false,
             ipc_scroll: false,
             top_dirty: false,
             seen_top: 0,

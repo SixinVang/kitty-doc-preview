@@ -2,6 +2,7 @@ mod caps;
 mod cat;
 mod clipboard;
 mod config;
+mod ctl;
 mod imgview;
 mod input;
 mod ipc;
@@ -64,11 +65,80 @@ struct Cli {
     /// PDF page to start on (1-based)
     #[arg(long, value_name = "N")]
     page: Option<usize>,
+    /// Markdown source line to scroll to (1-based)
+    #[arg(long, value_name = "N")]
+    line: Option<usize>,
+    /// Tint every match of TEXT on open (PDF and Markdown)
+    #[arg(long, value_name = "TEXT")]
+    highlight: Option<String>,
     /// Unix socket for editor scroll sync (Markdown only)
     #[arg(long, value_name = "PATH")]
     ipc: Option<PathBuf>,
+    /// Unix socket for agent control (goto/highlight/state, PDF and Markdown)
+    #[arg(long, value_name = "PATH")]
+    control: Option<PathBuf>,
     #[command(subcommand)]
     command: Option<Command>,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq, ValueEnum)]
+enum CaseChoice {
+    Smart,
+    Sensitive,
+    Insensitive,
+}
+
+impl CaseChoice {
+    fn ipc(self) -> ipc::Case {
+        match self {
+            CaseChoice::Smart => ipc::Case::Smart,
+            CaseChoice::Sensitive => ipc::Case::Sensitive,
+            CaseChoice::Insensitive => ipc::Case::Insensitive,
+        }
+    }
+}
+
+#[derive(Subcommand)]
+enum CtlCmd {
+    /// Put a PDF page, or a Markdown source line, at the top
+    Goto {
+        /// 1-based PDF page
+        #[arg(long, value_name = "N")]
+        page: Option<usize>,
+        /// Fraction of the page height to land on (0.0–1.0)
+        #[arg(long, value_name = "FRAC")]
+        pos: Option<f32>,
+        /// 1-based Markdown source line
+        #[arg(long, value_name = "N")]
+        line: Option<usize>,
+    },
+    /// Tint every match of TEXT (repeat --mark for several phrases)
+    Highlight {
+        /// Text to highlight; shorthand for one --mark
+        text: Option<String>,
+        /// TEXT=#rrggbb, repeatable
+        #[arg(long, value_name = "TEXT=COLOR", action = clap::ArgAction::Append)]
+        mark: Vec<String>,
+        /// Colour for the positional TEXT
+        #[arg(long, default_value = "#f5c451", value_name = "HEX")]
+        color: String,
+        /// Wash opacity, 0.05–0.45 (capped so text stays readable)
+        #[arg(long, default_value_t = ipc::DEFAULT_ALPHA, value_name = "FRAC")]
+        alpha: f32,
+        #[arg(long, value_enum, default_value_t = CaseChoice::Smart)]
+        case: CaseChoice,
+        /// Do not move the viewport to the first match
+        #[arg(long)]
+        no_jump: bool,
+    },
+    /// Remove every highlight (agent tints and the search highlight)
+    Clear,
+    /// Print the current page/line and highlight counts as JSON
+    State,
+    /// Reopen the file in place
+    Reload,
+    /// Send a raw JSON message (for protocol features without a flag)
+    Raw { json: String },
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, ValueEnum)]
@@ -87,12 +157,40 @@ enum Command {
         #[arg(long)]
         tall: bool,
     },
+    /// Send a command to a running preview's control socket
+    Ctl {
+        /// Control socket the preview was started with (`--control`)
+        #[arg(long, value_name = "PATH")]
+        socket: PathBuf,
+        /// Milliseconds to wait for a reply
+        #[arg(long, default_value_t = 1000, value_name = "MS")]
+        timeout: u64,
+        /// Print nothing; the exit status still reports success
+        #[arg(long)]
+        quiet: bool,
+        #[command(subcommand)]
+        cmd: CtlCmd,
+    },
 }
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
-    if let Some(Command::GenTest { path, tall }) = cli.command {
-        return gen_test(&path, tall);
+    match cli.command {
+        Some(Command::GenTest { path, tall }) => return gen_test(&path, tall),
+        Some(Command::Ctl {
+            socket,
+            timeout,
+            quiet,
+            cmd,
+        }) => {
+            return run_ctl(
+                &socket,
+                &cmd,
+                std::time::Duration::from_millis(timeout),
+                quiet,
+            )
+        }
+        None => {}
     }
 
     let mut config = Config::load(cli.config.as_deref())?;
@@ -153,11 +251,23 @@ fn main() -> Result<()> {
     let theme = resolve_theme(config.theme.name.as_deref(), &caps)?;
     let kind = caps::kind(&file);
     if cli.ipc.is_some() && kind != caps::Kind::Markdown {
-        bail!("--ipc is only supported for Markdown previews");
+        bail!("--ipc (editor scroll sync) is only supported for Markdown previews");
+    }
+    if cli.line.is_some() && kind != caps::Kind::Markdown {
+        bail!("--line is only supported for Markdown previews; use --page for PDFs");
+    }
+    if cli.page.is_some() && kind != caps::Kind::Pdf {
+        bail!("--page is only supported for PDF previews; use --line for Markdown");
+    }
+    if cli.highlight.is_some() && kind == caps::Kind::Image {
+        bail!("--highlight is only supported for Markdown and PDF previews");
+    }
+    if cli.control.is_some() && kind == caps::Kind::Image {
+        bail!("--control is only supported for Markdown and PDF previews");
     }
     if cli.cat || !std::io::stdout().is_terminal() {
-        if cli.ipc.is_some() {
-            bail!("--ipc needs an interactive preview; drop --cat");
+        if cli.ipc.is_some() || cli.control.is_some() || cli.highlight.is_some() {
+            bail!("--ipc, --control and --highlight need an interactive preview; drop --cat");
         }
         return cat::run(&file, kind, &caps, &theme, config.layout.max_width);
     }
@@ -171,11 +281,101 @@ fn main() -> Result<()> {
             &file,
             caps,
             theme,
-            config.layout.max_width,
-            cli.ipc.as_deref(),
+            mdview::Options {
+                max_width: config.layout.max_width,
+                line: cli.line,
+                highlight: cli.highlight.as_deref(),
+                ipc: cli.ipc.as_deref(),
+                control: cli.control.as_deref(),
+            },
         ),
-        caps::Kind::Pdf => pagedview::run(&file, caps, theme, cli.page),
+        caps::Kind::Pdf => pagedview::run(
+            &file,
+            caps,
+            theme,
+            pagedview::Options {
+                page: cli.page,
+                highlight: cli.highlight.as_deref(),
+                ipc: cli.ipc.as_deref(),
+                control: cli.control.as_deref(),
+            },
+        ),
     }
+}
+
+/// Build an IPC command from the `docp ctl` CLI and send it.
+fn run_ctl(
+    socket: &std::path::Path,
+    cmd: &CtlCmd,
+    timeout: std::time::Duration,
+    quiet: bool,
+) -> Result<()> {
+    use ipc::{Command as IpcCommand, Goto, Mark};
+    let command = match cmd {
+        CtlCmd::Goto { page, pos, line } => match (page, line) {
+            (Some(page), None) => IpcCommand::Goto(Goto::Page {
+                page: *page,
+                pos: *pos,
+            }),
+            (None, Some(line)) => IpcCommand::Goto(Goto::Line { line: *line }),
+            _ => bail!("goto needs exactly one of --page or --line"),
+        },
+        CtlCmd::Highlight {
+            text,
+            mark,
+            color,
+            alpha,
+            case,
+            no_jump,
+        } => {
+            let mut marks = Vec::new();
+            if let Some(text) = text {
+                marks.push(Mark {
+                    text: text.clone(),
+                    case: case.ipc(),
+                    color: Some(
+                        docmodel::Rgb::parse(color)
+                            .with_context(|| format!("bad colour {color:?}"))?,
+                    ),
+                    alpha: alpha.clamp(0.05, ipc::MAX_ALPHA),
+                });
+            }
+            for spec in mark {
+                let (text, color) = spec
+                    .rsplit_once('=')
+                    .with_context(|| format!("expected TEXT=#rrggbb, got {spec:?}"))?;
+                if text.is_empty() {
+                    bail!("empty text in --mark {spec:?}");
+                }
+                marks.push(Mark {
+                    text: text.to_string(),
+                    case: case.ipc(),
+                    color: Some(
+                        docmodel::Rgb::parse(color)
+                            .with_context(|| format!("bad colour {color:?}"))?,
+                    ),
+                    alpha: alpha.clamp(0.05, ipc::MAX_ALPHA),
+                });
+            }
+            if marks.is_empty() {
+                bail!("highlight needs TEXT or at least one --mark TEXT=COLOR");
+            }
+            IpcCommand::Highlight {
+                marks,
+                jump: !no_jump,
+            }
+        }
+        CtlCmd::Clear => IpcCommand::Clear,
+        CtlCmd::State => IpcCommand::State,
+        CtlCmd::Reload => IpcCommand::Reload,
+        CtlCmd::Raw { json } => {
+            // Parse first so a typo fails before touching the socket.
+            let _: serde_json::Value =
+                serde_json::from_str(json).with_context(|| format!("bad JSON: {json:?}"))?;
+            return ctl::send_raw(socket, json, timeout, quiet);
+        }
+    };
+    ctl::run(socket, &command, timeout, quiet)
 }
 
 fn resolve_theme(name: Option<&str>, caps: &caps::Caps) -> Result<Theme> {

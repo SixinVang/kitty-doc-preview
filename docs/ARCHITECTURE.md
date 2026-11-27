@@ -206,18 +206,56 @@ trait PdfBackend {          // 抽象留给未来 pdfium 备胎，先只写 mupd
 - **复制**：SGR 1006 鼠标 + PageText 命中做字符级选择（选择高亮同样画进 tile），`y` → OSC52 剪贴板
 - **大纲**：`t` 弹出目录浮层（文本行，回车跳转）
 
-### 5.4 编辑器同步（Neovim + Rex）
+### 5.4 编辑器同步与 agent 控制（Neovim + Rex + docp ctl）
 
-预览是 IPC 服务端，插件是客户端，双方用 Unix socket 上的行分隔 JSON：
+预览是 IPC 服务端，编辑器/agent 是客户端，双方用 Unix socket 上的行分隔 JSON。
+两个 socket 共用同一套事件通道，用 `Role` 区分：
+
+- `--ipc <socket>`（Editor）：Neovim 滚动同步，回发 `ready`/`top`；Markdown 专用。
+- `--control <socket>`（Control）：agent 命令，两者都支持。可以只给 `--control`，
+  也可以两个都给（主循环同时 select 两个 receiver）。
 
 ```jsonc
 // 编辑器 -> 预览
 {"v":1,"type":"sync","line":42}     // 视口顶部的源码行（1-based）
 {"v":1,"type":"close"}
 // 预览 -> 编辑器
-{"v":1,"type":"ready"}
+{"v":1,"type":"ready","role":"editor"}
 {"v":1,"type":"top","line":42,"block":7}
+
+// agent -> 预览
+{"v":1,"type":"goto","page":12}                     // PDF，1-based
+{"v":1,"type":"goto","page":12,"pos":0.25}          // 再下移到页面 25% 处
+{"v":1,"type":"goto","line":42}                     // Markdown 源码行
+{"v":1,"type":"highlight","text":"foo"}             // 上色不跳转
+{"v":1,"type":"highlight","text":"foo","jump":true}
+{"v":1,"type":"highlight","marks":[
+  {"text":"error","color":"#f7768e","case":"smart","alpha":0.22}
+]}
+{"v":1,"type":"clear"} | {"v":1,"type":"state"} | {"v":1,"type":"reload"}
+// 预览 -> agent
+{"v":1,"type":"ready","role":"control"}
+{"v":1,"type":"ack","cmd":"goto","page":12,"pages":20}
+{"v":1,"type":"state","kind":"pdf","page":12,"pages":20,"pos":0.0,
+ "top_row":411,"zoom":1.0,"hits":3,"highlights":[…]}
+{"v":1,"type":"error","message":"goto line is only supported for Markdown…"}
 ```
+
+- **高亮是 tint，不是实心块**：agent 自选颜色，`alpha` 默认 0.22、上限 0.45
+  （`ipc::DEFAULT_ALPHA/MAX_ALPHA`）。Markdown 把颜色混进 cell 背景
+  （`bg.mix(color, alpha)`，见 `search::painted_line` 的 `marks` 参数）；
+  PDF 在 `render-pdf::blend_marks` 里按 alpha 混进 tile 像素。这样文字原本的
+  前景色不被覆盖，页面也不会被糊成一块。搜索高亮始终叠在 tint 之上。
+- **`highlight` 是整体替换**：一次调用给全量 `marks`，视图侧不维护增量协议；
+  每个 mark 独立搜索（PDF 每次一个 `Req::Search`，seq 判定过期回复）。
+- **`jump`**：Markdown 同步完成；PDF 等第一个 mark 的搜索结果回来后再跳，
+  用 `jump_after = seq` 记录。
+- `highlight` 立即回 ack（异步光栅化），命中数用 `state` 查询；`goto` ack
+  带落点页码，`state` 带 page/pos 或 line/row 以及每个 mark 的命中数。
+- **多客户端**：每个连接一个读线程，写端注册表加锁；`ready`/`top` 只发给
+  Editor 角色，ack/state 只回请求方。socket 权限 0600。
+- `docp ctl --socket PATH <cmd>` 是内置客户端：写一行，等待 ack/state/error，
+  打印紧凑 JSON，超时/错误非零退出；`raw JSON` 透传新命令。
 
 - `docp --ipc <socket> file.md`：仅 Markdown；每次解析保存 `line_starts`，
   `Block.src` 存 pulldown-cmark 的顶层字节范围（`render-md/src/doc.rs`）。
@@ -235,7 +273,10 @@ trait PdfBackend {          // 抽象留给未来 pdfium 备胎，先只写 mupd
 - 线程：socket 读取在专属线程，事件经 channel 进主循环；终端写仍只在主线程。
   `close`/EOF 只丢弃客户端，预览继续运行，插件可以重连。
 - socket 路径由插件生成（`stdpath("run") .. "/docp-<bufnr>.sock"`），预览启动时
-  清理陈旧文件、退出时删除。
+  清理陈旧文件、退出时删除；agent 侧路径由 skill 的 `docp-pane.sh` 按文档绝对路径
+  哈希到 `$XDG_CACHE_HOME/docp/ctl/ctl-<hash>.sock`。
+- CLI：`--page N`/`--line N`/`--highlight TEXT` 是打开时的等价快捷方式；
+  `--page + --control` 让 PDF 一开就在目标页并可直接接控制命令。
 
 ## 6. 并发模型
 

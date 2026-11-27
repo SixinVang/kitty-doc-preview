@@ -1,7 +1,7 @@
 //! Backend tests against a checked-in one-page PDF: page geometry and that a
 //! clipped band is pixel-identical to the same region of a full-page render.
 
-use render_pdf::Pdf;
+use render_pdf::{Mark, Pdf};
 use std::sync::{Mutex, MutexGuard};
 
 /// MuPDF keeps process-wide font caches and asserts when several `Document`s
@@ -113,7 +113,7 @@ fn search_hits_are_tinted_into_the_band() {
     let y0 = first.1.y0.floor().max(0.0) as u32;
     let plain = pdf.render_band(0, scale, x0, y0, 120, 40, &[]).unwrap();
     let tinted = pdf
-        .render_band(0, scale, x0, y0, 120, 40, &[(first.1, true)])
+        .render_band(0, scale, x0, y0, 120, 40, &[Mark::search(first.1, true)])
         .unwrap();
     let changed = plain
         .pixels()
@@ -125,4 +125,40 @@ fn search_hits_are_tinted_into_the_band() {
         "expected a highlight, changed {changed} pixels"
     );
     assert!((w, h) == (595.0, 842.0));
+}
+
+#[test]
+fn agent_tint_is_a_subtle_wash() {
+    let _guard = serial();
+    let mut pdf = open();
+    let hits = pdf.search("quick brown fox").unwrap();
+    let first = hits[0].1;
+    let scale = 1.0;
+    let x0 = first.x0.floor().max(0.0) as u32;
+    let y0 = first.y0.floor().max(0.0) as u32;
+    let plain = pdf.render_band(0, scale, x0, y0, 120, 40, &[]).unwrap();
+    let tinted = pdf
+        .render_band(
+            0,
+            scale,
+            x0,
+            y0,
+            120,
+            40,
+            &[Mark::tint(first, [40, 120, 255], 0.22)],
+        )
+        .unwrap();
+    let changed = plain
+        .pixels()
+        .zip(tinted.pixels())
+        .filter(|(a, b)| a != b)
+        .count();
+    assert!(changed > 100, "expected a tint, changed {changed} pixels");
+    // A wash keeps the ink dark: no pixel should jump to the tint colour.
+    assert!(
+        tinted
+            .pixels()
+            .any(|p| p[0] < 60 && p[1] < 60 && p[2] < 120),
+        "text ink was washed out"
+    );
 }

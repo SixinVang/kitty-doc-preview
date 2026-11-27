@@ -7,7 +7,7 @@ dependencies (no Node, no browser, no poppler).
 
 Source: <https://github.com/SixinVang/kitty-doc-preview>
 
-Status: **M3a** — images + Markdown (live preview, Neovim scroll sync) + PDF (paged, zoom, reload).
+Status: **M3a** — images + Markdown (live preview, Neovim scroll sync) + PDF (paged, zoom, reload) + agent control socket (`goto`/`highlight`/`state`).
 
 ![Neovim on the left, docp previewing the same Markdown on the right](docs/nvim-with-docp.png)
 
@@ -62,7 +62,31 @@ docp --theme light notes.md # terminal (default) | dark | light
 docp --cat notes.md         # plain styled output, no alt screen
 docp --info                 # print detected capabilities and config
 docp --ipc /tmp/p.sock n.md # also serve editor scroll sync (Neovim plugin)
+docp --control /tmp/d.sock paper.pdf  # serve agent control (goto/highlight/state)
+docp --line 240 notes.md    # open Markdown at source line 240
+docp --highlight "TODO" notes.md      # tint matches on open
 ```
+
+### Agent control
+
+`--control <socket>` (or the same server via `--ipc`) accepts newline-delimited
+JSON commands from an agent, and `docp ctl` is the bundled client:
+
+```sh
+docp ctl --socket /tmp/d.sock goto --page 12            # PDF, 1-based
+docp ctl --socket /tmp/d.sock goto --page 12 --pos 0.3  # 30 % down the page
+docp ctl --socket /tmp/d.sock goto --line 240           # Markdown source line
+docp ctl --socket /tmp/d.sock state                     # JSON page/line/hits
+docp ctl --socket /tmp/d.sock highlight "conclusion" --color "#7aa2f7"
+docp ctl --socket /tmp/d.sock highlight --mark "error=#f7768e" --mark "warn=#e0af68"
+docp ctl --socket /tmp/d.sock clear
+```
+
+Highlights are **tints**, not opaque fills: the colour is mixed into the cell
+background (Markdown) or blended into the tile at low alpha (PDF), so the text
+underneath keeps its own colours. `--alpha` defaults to `0.22` and is capped at
+`0.45`. `goto`/`state` print one JSON line; a `highlight` replaces the previous
+set. Run `docp ctl --help` for the full command list.
 
 Fonts and layout are configurable, by file or by flag (flags win):
 
@@ -127,6 +151,11 @@ number sits in the left gutter and in the status bar.
   a compact properties card instead of leaking into the body: nested keys are
   flattened to `author.name`, lists join into one line, block scalars wrap
   under the key column, and malformed YAML falls back to a highlighted block.
+- **Agent control socket.** `--control <socket>` serves `goto` (PDF page +
+  position, Markdown source line), `highlight` (agent-chosen colour, applied as
+  a low-alpha tint), `clear`, `state` and `reload` over line-delimited JSON;
+  `docp ctl` is a zero-dependency client. Editor sync (`--ipc`) and control can
+  run side by side, each on its own socket, with any number of clients.
 - **Vim-style search.** `/` searches forward and `?` backward; `n`/`N` repeat
   in the same or opposite direction and wrap around the document. Matching is
   smartcase (case-insensitive until the pattern contains an uppercase letter)
@@ -264,6 +293,9 @@ Typical agent use, after the skill loads:
 ```sh
 ~/.agents/skills/docp-preview/scripts/docp-pane.sh open docs/ARCHITECTURE.md
 ~/.agents/skills/docp-preview/scripts/docp-pane.sh open paper.pdf --page 12 --ratio 55
+~/.agents/skills/docp-preview/scripts/docp-pane.sh goto paper.pdf --page 12
+~/.agents/skills/docp-preview/scripts/docp-pane.sh highlight paper.pdf "conclusion" --color "#7aa2f7"
+~/.agents/skills/docp-preview/scripts/docp-pane.sh state paper.pdf
 ~/.agents/skills/docp-preview/scripts/docp-pane.sh list
 ~/.agents/skills/docp-preview/scripts/docp-pane.sh close docs/ARCHITECTURE.md
 ```

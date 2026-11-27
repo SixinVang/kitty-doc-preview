@@ -7,6 +7,35 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use docmodel::{char_cols, Attrs, Cell, Line, Rgb};
 
+/// Search case mode.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Case {
+    /// Case-insensitive until the needle contains an uppercase letter.
+    #[default]
+    Smart,
+    Sensitive,
+    Insensitive,
+}
+
+impl Case {
+    pub fn parse(s: &str) -> Option<Case> {
+        match s {
+            "smart" => Some(Case::Smart),
+            "sensitive" => Some(Case::Sensitive),
+            "insensitive" => Some(Case::Insensitive),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Case::Smart => "smart",
+            Case::Sensitive => "sensitive",
+            Case::Insensitive => "insensitive",
+        }
+    }
+}
+
 /// An active `/` or `?` prompt. The view owns routing so `q` types a letter
 /// instead of quitting while the prompt is open.
 pub struct Prompt {
@@ -73,11 +102,21 @@ impl Prompt {
 ///
 /// Matching is case-insensitive unless the needle contains an uppercase
 /// letter (smartcase), mirroring the way people type prose in a preview.
+#[allow(dead_code)] // kept as the convenient smartcase entry point
 pub fn find_in_line(line: &Line, needle: &str) -> Vec<(usize, usize)> {
+    find_in_line_case(line, needle, Case::Smart)
+}
+
+/// Like [`find_in_line`] with an explicit case mode.
+pub fn find_in_line_case(line: &Line, needle: &str, case: Case) -> Vec<(usize, usize)> {
     if needle.is_empty() {
         return Vec::new();
     }
-    let sensitive = needle.chars().any(char::is_uppercase);
+    let sensitive = match case {
+        Case::Sensitive => true,
+        Case::Insensitive => false,
+        Case::Smart => needle.chars().any(char::is_uppercase),
+    };
     let needle = if sensitive {
         needle.to_string()
     } else {
@@ -127,11 +166,13 @@ pub fn find_in_line(line: &Line, needle: &str) -> Vec<(usize, usize)> {
 /// then the current search hit, then ordinary hits, then the cell's own
 /// background. Runs with the same attributes are merged, so a line with no
 /// overlays encodes exactly as before.
+#[allow(clippy::too_many_arguments)]
 pub fn painted_line(
     line: &Line,
     width: usize,
     selection: Option<(usize, usize)>,
     hits: &[(usize, usize, bool)],
+    marks: &[(usize, usize, Rgb)],
     sel_bg: Rgb,
     hit_bg: Rgb,
     cur_bg: Rgb,
@@ -147,6 +188,12 @@ pub fn painted_line(
                     return Some(cur_bg);
                 }
                 bg = Some(hit_bg);
+            }
+        }
+        // Agent marks sit under the search highlight so a query stays legible.
+        for &(from, to, tint) in marks {
+            if col >= from && col < to {
+                bg = Some(tint);
             }
         }
         bg
@@ -238,6 +285,7 @@ mod tests {
             80,
             None,
             &[(1, 3, false)],
+            &[],
             Rgb(9, 9, 9),
             bg,
             Rgb(4, 5, 6),
@@ -253,11 +301,42 @@ mod tests {
         let cur = Rgb(2, 2, 2);
         let sel = Rgb(3, 3, 3);
         let hits = [(0, 4, false), (1, 2, true)];
-        let out = painted_line(&line("abcd"), 80, None, &hits, sel, hit, cur);
+        let out = painted_line(&line("abcd"), 80, None, &hits, &[], sel, hit, cur);
         assert_eq!(out.cells[0].attrs.bg, Some(hit));
         assert_eq!(out.cells[1].attrs.bg, Some(cur));
-        let out = painted_line(&line("abcd"), 80, Some((0, 2)), &hits, sel, hit, cur);
+        let out = painted_line(&line("abcd"), 80, Some((0, 2)), &hits, &[], sel, hit, cur);
         assert_eq!(out.cells[0].attrs.bg, Some(sel));
+    }
+
+    #[test]
+    fn case_modes_control_matching() {
+        let l = line("Rust and rust");
+        assert_eq!(
+            find_in_line_case(&l, "Rust", Case::Insensitive),
+            vec![(0, 4), (9, 13)]
+        );
+        assert_eq!(find_in_line_case(&l, "Rust", Case::Smart), vec![(0, 4)]);
+        assert_eq!(find_in_line_case(&l, "Rust", Case::Sensitive), vec![(0, 4)]);
+    }
+
+    #[test]
+    fn agent_marks_are_a_wash_under_the_search_hit() {
+        let tint = Rgb(10, 20, 30);
+        let hit = Rgb(1, 1, 1);
+        let out = painted_line(
+            &line("abcd"),
+            80,
+            None,
+            &[(0, 2, false)],
+            &[(1, 3, tint)],
+            Rgb(9, 9, 9),
+            hit,
+            Rgb(2, 2, 2),
+        );
+        // Search wins where both apply; the mark tints only the uncovered part.
+        assert_eq!(out.cells[0].attrs.bg, Some(hit));
+        assert_eq!(out.cells[1].attrs.bg, Some(tint));
+        assert_eq!(out.cells.last().unwrap().attrs.bg, None);
     }
 
     #[test]

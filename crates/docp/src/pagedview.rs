@@ -10,6 +10,7 @@
 
 use crate::caps::Caps;
 use crate::input::Input;
+use crate::ipc::{self, Case, Command, Goto, Role};
 use crate::screen::{Frame, Screen};
 use crate::search::{Prompt, Step};
 use anyhow::{bail, Context, Result};
@@ -17,7 +18,7 @@ use crossbeam_channel::{select, unbounded, Receiver, Sender};
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind};
 use docmodel::{Attrs, Theme};
 use notify::Watcher;
-use render_pdf::{Hit, Meta, Pdf};
+use render_pdf::{Hit, Mark, Meta, Pdf};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -100,7 +101,7 @@ enum Req {
         y0: u32,
         w: u32,
         h: u32,
-        hits: Vec<(Hit, bool)>,
+        marks: Vec<Mark>,
     },
     Search {
         seq: u64,
@@ -147,12 +148,12 @@ fn worker(rx: Receiver<Req>, tx: Sender<Rep>) {
                 y0,
                 w,
                 h,
-                hits,
+                marks,
             } => {
                 let start = Instant::now();
                 let result = match pdf.as_mut() {
                     Some(p) => p
-                        .render_band(page, scale, x0, y0, w, h, &hits)
+                        .render_band(page, scale, x0, y0, w, h, &marks)
                         .and_then(|img| render_img::encode_png(&img)),
                     None => Err(anyhow::anyhow!("document is not open")),
                 }
@@ -171,7 +172,19 @@ fn worker(rx: Receiver<Req>, tx: Sender<Rep>) {
     }
 }
 
-pub fn run(path: &Path, mut caps: Caps, theme: Theme, start_page: Option<usize>) -> Result<()> {
+/// Interaction options parsed from the CLI.
+pub struct Options<'a> {
+    /// 1-based page to open on.
+    pub page: Option<usize>,
+    /// Phrase to tint on open.
+    pub highlight: Option<&'a str>,
+    /// Editor scroll-sync socket (accepted for symmetry; PDF has no sync).
+    pub ipc: Option<&'a Path>,
+    /// Agent control socket (`docp ctl`).
+    pub control: Option<&'a Path>,
+}
+
+pub fn run(path: &Path, mut caps: Caps, theme: Theme, opts: Options<'_>) -> Result<()> {
     crate::caps::settle(&mut caps);
     let path = std::fs::canonicalize(path).context("canonicalize")?;
     let name = path
@@ -195,6 +208,17 @@ pub fn run(path: &Path, mut caps: Caps, theme: Theme, start_page: Option<usize>)
         Ok(_) => bail!("unexpected reply from the pdf render thread"),
         Err(e) => bail!("pdf render thread did not answer: {e}"),
     };
+
+    // Both sockets feed one channel; the role tag only affects where `ready`
+    // and `top` go (PDF has no editor sync, but `--ipc` still accepts commands).
+    let (ipc_tx, ipc_rx) = unbounded();
+    let mut servers = Vec::new();
+    if let Some(sock) = opts.ipc {
+        servers.push(ipc::Ipc::listen(sock, Role::Editor, ipc_tx.clone())?);
+    }
+    if let Some(sock) = opts.control {
+        servers.push(ipc::Ipc::listen(sock, Role::Control, ipc_tx.clone())?);
+    }
 
     let (cw, ch) = (caps.cell.0.max(1) as u32, caps.cell.1.max(1) as u32);
     let mut screen = Screen::new(caps.clone(), theme.clone());
@@ -238,13 +262,21 @@ pub fn run(path: &Path, mut caps: Caps, theme: Theme, start_page: Option<usize>)
         current_hit: None,
         search_seq: 0,
         search_pending: None,
+        search_jump: true,
         hgen: 0,
+        servers,
+        _ipc_idle: Some(ipc_tx),
+        annos: Vec::new(),
+        next_anno_seq: 0,
+        jump_after: None,
         out: Vec::new(),
     };
     app.layout();
-    if let Some(n) = start_page {
-        let p = n.saturating_sub(1).min(app.meta.pages - 1);
-        app.top = app.starts[p];
+    if let Some(n) = opts.page {
+        app.goto_page(n, None);
+    }
+    if let Some(text) = opts.highlight {
+        app.set_highlights(vec![ipc::Mark::new(text)], false);
     }
 
     crate::screen::enter()?;
@@ -280,7 +312,7 @@ pub fn run(path: &Path, mut caps: Caps, theme: Theme, start_page: Option<usize>)
 
     let result = app
         .paint(&mut screen)
-        .and_then(|_| app.event_loop(&mut screen, &input, fs_rx));
+        .and_then(|_| app.event_loop(&mut screen, &input, fs_rx, ipc_rx));
     app.cleanup();
     crate::screen::leave();
     result
@@ -339,13 +371,43 @@ struct App {
     current_hit: Option<usize>,
     search_seq: u64,
     search_pending: Option<u64>,
-    /// Bumped whenever the highlights baked into tiles become stale.
+    /// Whether a search result should move the viewport (agent `highlight`
+    /// without `jump` must not scroll).
+    search_jump: bool,
+    /// Bumped whenever the highlights baked into tiles become stale, including
+    /// agent tint changes.
     hgen: u64,
+
+    servers: Vec<ipc::Ipc>,
+    /// Keeps the event channel open when no socket was requested.
+    _ipc_idle: Option<Sender<ipc::Event>>,
+    /// Agent-requested tinted phrases.
+    annos: Vec<Anno>,
+    next_anno_seq: u64,
+    /// When the first annotation's search reply lands, jump to its first hit.
+    jump_after: Option<u64>,
+
     out: Vec<u8>,
 }
 
+/// A phrase the agent asked to tint, plus the matches found for it.
+struct Anno {
+    text: String,
+    case: Case,
+    color: docmodel::Rgb,
+    alpha: f32,
+    seq: u64,
+    hits: Vec<(usize, Hit)>,
+}
+
 impl App {
-    fn event_loop(&mut self, screen: &mut Screen, input: &Input, fs: Receiver<()>) -> Result<()> {
+    fn event_loop(
+        &mut self,
+        screen: &mut Screen,
+        input: &Input,
+        fs: Receiver<()>,
+        ipc_events: Receiver<ipc::Event>,
+    ) -> Result<()> {
         let reps = self.rep_rx.clone();
         let events = input.events.clone();
         let mut reload_at: Option<Instant> = None;
@@ -372,6 +434,7 @@ impl App {
                     self.edit_started.get_or_insert_with(Instant::now);
                 },
                 recv(reps) -> r => if let Ok(r) = r { repaint |= self.on_done(screen, r); },
+                recv(ipc_events) -> m => if let Ok(m) = m { repaint |= self.on_ipc(m); },
                 default(timeout) => {},
             }
             while let Ok(ev) = events.try_recv() {
@@ -383,6 +446,9 @@ impl App {
             }
             while let Ok(r) = reps.try_recv() {
                 repaint |= self.on_done(screen, r);
+            }
+            while let Ok(m) = ipc_events.try_recv() {
+                repaint |= self.on_ipc(m);
             }
             if quit {
                 return Ok(());
@@ -626,8 +692,10 @@ impl App {
             // its highlight can be dismissed without leaving.
             KeyCode::Char('q') => return true,
             KeyCode::Esc => {
-                if self.query.is_some() {
+                if self.query.is_some() || !self.annos.is_empty() {
                     self.clear_search();
+                    self.annos.clear();
+                    self.hgen += 1;
                     *repaint = true;
                 } else {
                     return true;
@@ -725,7 +793,7 @@ impl App {
                 let forward = prompt.forward;
                 self.prompt = None;
                 match buf.or_else(|| self.last_query.clone()) {
-                    Some(needle) => self.start_search(needle, forward),
+                    Some(needle) => self.start_search(needle, forward, true),
                     None => self.message = Some("no previous search".into()),
                 }
                 *repaint = true;
@@ -743,9 +811,10 @@ impl App {
         (p, in_page / scale)
     }
 
-    fn start_search(&mut self, needle: String, forward: bool) {
+    fn start_search(&mut self, needle: String, forward: bool, jump: bool) {
         self.last_query = Some(needle.clone());
         self.dir_forward = forward;
+        self.search_jump = jump;
         self.query = Some(needle.clone());
         self.hits.clear();
         self.current_hit = None;
@@ -824,6 +893,10 @@ impl App {
         let Some((page, hit)) = self.hits.get(idx).copied() else {
             return;
         };
+        self.jump_to(page, hit);
+    }
+
+    fn jump_to(&mut self, page: usize, hit: Hit) {
         let ch = self.cell.1.max(1) as u64;
         let scale = self.scale_of(page);
         let y_px = (hit.y0.max(0.0) * scale).round().max(0.0) as u64;
@@ -848,14 +921,185 @@ impl App {
         }
     }
 
-    /// Hits on one page, flagged when they are the current match.
-    fn hits_on(&self, page: usize) -> Vec<(Hit, bool)> {
-        self.hits
-            .iter()
-            .enumerate()
-            .filter(|(_, (p, _))| *p == page)
-            .map(|(i, (_, h))| (*h, Some(i) == self.current_hit))
-            .collect()
+    // ---- agent control ----
+
+    fn server(&self, role: Role) -> Option<&ipc::Ipc> {
+        self.servers.iter().find(|s| s.role() == role)
+    }
+
+    fn on_ipc(&mut self, ev: ipc::Event) -> bool {
+        match ev {
+            ipc::Event::Connected { id, role } => {
+                if let Some(server) = self.server(role) {
+                    server.send_ready(id);
+                }
+                false
+            }
+            ipc::Event::Command { id, role, cmd } => self.on_command(id, role, cmd),
+            ipc::Event::Disconnected { .. } => false,
+        }
+    }
+
+    fn on_command(&mut self, id: ipc::ClientId, role: Role, cmd: Command) -> bool {
+        match cmd {
+            Command::Goto(Goto::Page { page, pos }) => {
+                self.goto_page(page, pos);
+                let ack = serde_json::json!({
+                    "page": self.page_at(self.top) + 1,
+                    "pages": self.meta.pages,
+                });
+                if let Some(server) = self.server(role) {
+                    server.send_ack(id, "goto", ack);
+                }
+                true
+            }
+            Command::Goto(Goto::Line { .. }) => {
+                if let Some(server) = self.server(role) {
+                    server.send_error(
+                        id,
+                        "goto line is only supported for Markdown documents; use goto page",
+                    );
+                }
+                false
+            }
+            Command::Highlight { marks, jump } => {
+                let n = marks.len();
+                self.set_highlights(marks, jump);
+                if let Some(server) = self.server(role) {
+                    server.send_ack(
+                        id,
+                        "highlight",
+                        serde_json::json!({"marks": n, "case": "insensitive"}),
+                    );
+                }
+                true
+            }
+            Command::Clear => {
+                let had = self.query.is_some() || !self.annos.is_empty();
+                self.clear_search();
+                self.annos.clear();
+                self.jump_after = None;
+                self.hgen += 1;
+                if let Some(server) = self.server(role) {
+                    server.send_ack(id, "clear", serde_json::json!({}));
+                }
+                had
+            }
+            Command::State => {
+                let state = self.state();
+                if let Some(server) = self.server(role) {
+                    server.send_state(id, state);
+                }
+                false
+            }
+            Command::Reload => {
+                self.request_reload();
+                if let Some(server) = self.server(role) {
+                    server.send_ack(id, "reload", serde_json::json!({}));
+                }
+                false
+            }
+            Command::Sync { .. } => false,
+            Command::Close => {
+                if role == Role::Editor {
+                    if let Some(server) = self.server(role) {
+                        server.disconnect(id);
+                    }
+                }
+                false
+            }
+        }
+    }
+
+    /// Put `page` (1-based) at the top, optionally `pos` of the way down it.
+    fn goto_page(&mut self, page: usize, pos: Option<f32>) {
+        if self.meta.pages == 0 {
+            return;
+        }
+        let p = page.saturating_sub(1).min(self.meta.pages - 1);
+        let frac = pos.unwrap_or(0.0).clamp(0.0, 1.0);
+        self.glide = None;
+        self.follow = false;
+        let y_pt = frac * self.meta.sizes[p].1;
+        let in_page = (y_pt * self.scale_of(p)).round().max(0.0) as u64;
+        let px = self.starts[p] as u64 * self.cell.1 as u64 + in_page;
+        self.set_scroll_px(px);
+    }
+
+    fn set_highlights(&mut self, marks: Vec<ipc::Mark>, jump: bool) {
+        let accent = self.theme.accent();
+        self.annos.clear();
+        self.jump_after = None;
+        let mut first = None;
+        for m in marks {
+            self.next_anno_seq += 1;
+            let seq = self.next_anno_seq;
+            first.get_or_insert(seq);
+            // PDF text search is case-insensitive in MuPDF; `case` is accepted
+            // for protocol symmetry and reported back in the ack.
+            let _ = m.case;
+            self.annos.push(Anno {
+                color: m.tint(accent),
+                text: m.text.clone(),
+                case: m.case,
+                alpha: m.alpha,
+                seq,
+                hits: Vec::new(),
+            });
+            let _ = self.req_tx.send(Req::Search {
+                seq,
+                needle: m.text,
+            });
+        }
+        if jump {
+            self.jump_after = first;
+        }
+        self.hgen += 1;
+    }
+
+    fn state(&self) -> serde_json::Value {
+        let p = self.page_at(self.top);
+        let (_, frac) = self.anchor();
+        serde_json::json!({
+            "v": ipc::V,
+            "type": "state",
+            "kind": "pdf",
+            "file": self.path.display().to_string(),
+            "page": p + 1,
+            "pages": self.meta.pages,
+            "pos": frac,
+            "top_row": self.top + 1,
+            "view": self.view_height(),
+            "zoom": ZOOMS[self.zoom],
+            "query": self.query.clone(),
+            "hits": self.hits.len(),
+            "current": self.current_hit.map(|i| i + 1),
+            "highlights": self.annos.iter().map(|a| serde_json::json!({
+                "text": a.text,
+                "color": a.color.hex(),
+                "alpha": a.alpha,
+                "hits": a.hits.len(),
+            })).collect::<Vec<_>>(),
+        })
+    }
+
+    /// Marks to bake into a tile: agent tints first, then the search highlight
+    /// so a query stays on top of the wash.
+    fn marks_on(&self, page: usize) -> Vec<Mark> {
+        let mut out = Vec::new();
+        for a in &self.annos {
+            for (p, h) in &a.hits {
+                if *p == page {
+                    out.push(Mark::tint(*h, [a.color.0, a.color.1, a.color.2], a.alpha));
+                }
+            }
+        }
+        for (i, (p, h)) in self.hits.iter().enumerate() {
+            if *p == page {
+                out.push(Mark::search(*h, Some(i) == self.current_hit));
+            }
+        }
+        out
     }
 
     fn scroll(&mut self, by: isize, animate: bool, repaint: &mut bool) {
@@ -1022,7 +1266,7 @@ impl App {
             y0,
             w: self.px_w(),
             h,
-            hits: self.hits_on(page),
+            marks: self.marks_on(page),
         });
     }
 
@@ -1106,7 +1350,21 @@ impl App {
                         self.message = None;
                         if let Some(needle) = self.query.clone() {
                             // The old hits belonged to the old document.
-                            self.start_search(needle, self.dir_forward);
+                            self.start_search(needle, self.dir_forward, self.search_jump);
+                        }
+                        // Annotations too: new seqs so stale replies are dropped.
+                        let marks = std::mem::take(&mut self.annos);
+                        if !marks.is_empty() {
+                            let marks = marks
+                                .into_iter()
+                                .map(|a| ipc::Mark {
+                                    text: a.text,
+                                    case: a.case,
+                                    color: Some(a.color),
+                                    alpha: a.alpha,
+                                })
+                                .collect();
+                            self.set_highlights(marks, false);
                         }
                         screen.invalidate();
                         true
@@ -1169,26 +1427,46 @@ impl App {
                 }
             }
             Rep::Searched { seq, result } => {
-                if self.search_pending != Some(seq) {
-                    return false;
-                }
-                self.search_pending = None;
-                match result {
-                    Ok(hits) => {
-                        self.hits = hits;
-                        self.current_hit = None;
-                        self.hgen += 1;
-                        if self.hits.is_empty() {
-                            let q = self.query.as_deref().unwrap_or("").to_string();
-                            self.message = Some(format!("pattern not found: {q}"));
-                        } else {
-                            self.advance_hit(self.dir_forward);
+                if self.search_pending == Some(seq) {
+                    self.search_pending = None;
+                    match result {
+                        Ok(hits) => {
+                            self.hits = hits;
+                            self.current_hit = None;
+                            self.hgen += 1;
+                            if self.hits.is_empty() {
+                                let q = self.query.as_deref().unwrap_or("").to_string();
+                                self.message = Some(format!("pattern not found: {q}"));
+                            } else if self.search_jump {
+                                self.advance_hit(self.dir_forward);
+                            }
+                            true
                         }
-                        true
+                        Err(e) => {
+                            self.message = Some(e);
+                            true
+                        }
                     }
-                    Err(e) => {
-                        self.message = Some(e);
-                        true
+                } else {
+                    let Some(i) = self.annos.iter().position(|a| a.seq == seq) else {
+                        return false;
+                    };
+                    match result {
+                        Ok(hits) => {
+                            self.annos[i].hits = hits;
+                            self.hgen += 1;
+                            if self.jump_after == Some(seq) {
+                                self.jump_after = None;
+                                if let Some((page, hit)) = self.annos[i].hits.first().copied() {
+                                    self.jump_to(page, hit);
+                                }
+                            }
+                            true
+                        }
+                        Err(e) => {
+                            self.message = Some(e);
+                            true
+                        }
                     }
                 }
             }

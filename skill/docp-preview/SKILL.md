@@ -1,6 +1,6 @@
 ---
 name: docp-preview
-description: Open Markdown, PDF or image files in a live docp preview pane inside Rex, and drive that pane (pages, zoom, close). Use when the user asks to show, preview, render or open a .md/.pdf/image document, or when a long report, wide table, Mermaid diagram or finished PDF is worth reviewing visually instead of as raw text.
+description: Open Markdown, PDF or image files in a live docp preview pane inside Rex, and drive that pane natively (goto page/line, tinted highlights, state, close). Use when the user asks to show, preview, render or open a .md/.pdf/image document, or when a long report, wide table, Mermaid diagram or finished PDF is worth reviewing visually instead of as raw text.
 ---
 
 # docp preview panes
@@ -33,7 +33,10 @@ screen, needs keyboard input, and would block the session. Never pass `--wait`.
 
 ## Preconditions
 
-1. Rex context: `REX_SESSION` and `REX_BLOCK` are set. If not, run
+1. Rex context: `REX_BLOCK` is set. Current Rex does **not** export
+   `REX_SESSION`; resolve it with
+   `rex block inspect "$REX_BLOCK" --json | jq -r .session_id` (the bundled
+   script does this automatically). If `REX_BLOCK` is unset, run
    `rex whoami --json` and `rex ls --json`, and ask the user which session/pane
    to use.
 2. `docp` on `PATH` (`command -v docp`, else `~/.local/bin/docp`). If missing,
@@ -62,14 +65,18 @@ It prints the `block:<id>` on stdout, a human note on stderr. Exit codes:
 `0` ok, `2` not in Rex, `3` bad input, `4` rex/docp failed (message already
 printed).
 
-Subcommands: `open FILE [--page N] [--ratio R] [--theme terminal|dark|light]
-[--reopen]`, `close FILE`, `close-block BLOCK_ID`, `list`.
+Subcommands: `open FILE [--page N] [--line N] [--highlight TEXT] [--ratio R]
+[--theme terminal|dark|light] [--reopen] [--no-control]`, `goto FILE --page N
+[--pos 0..1]` or `goto FILE --line N`, `highlight FILE TEXT [--color HEX]
+[--alpha 0.05..0.45] [--no-jump]`, `clear FILE`, `state FILE`, `reload FILE`,
+`raw FILE JSON`, `close FILE`, `close-block BLOCK_ID`, `list`.
 
 ### Manual equivalent (no script available)
 
 ```sh
 path=$(realpath notes.md)
-out=$(rex split -s "$REX_SESSION" -b "$REX_BLOCK" --split=right --ratio 40 \
+session=${REX_SESSION:-$(rex block inspect "$REX_BLOCK" --json | jq -r .session_id)}
+out=$(rex split -s "$session" -b "$REX_BLOCK" --split=right --ratio 40 \
       --label "docp: $(basename "$path")" --focus=false --json -- docp "$path")
 pane=$(printf '%s' "$out" | jq -er '.block_ids[0]')
 sleep 1
@@ -89,7 +96,7 @@ when the document is wide (tables) and the pane has more width than height.
   land); do not open another pane.
 - Same file opened twice = two panes. Check first:
   `~/.agents/skills/docp-preview/scripts/docp-pane.sh list`, or
-  `rex block ls -s "$REX_SESSION" --json | jq -r '.blocks[] | select(.label|startswith("docp: ")) | "\(.block_id)\t\(.label)"'`.
+  `rex block ls -s "$session" --json | jq -r '.blocks[] | select(.label|startswith("docp: ")) | "\(.block_id)\t\(.label)"'`.
   Labels use the basename only, so `a/notes.md` and `b/notes.md` share a label —
   keep one such document open at a time, or close by block id.
 - Force a fresh render (changed flags/binary, docp wedged): `... open FILE
@@ -100,9 +107,58 @@ when the document is wide (tables) and the pane has more width than height.
 - The pane dies if the user presses `q`; a later `rex capture` then reports a
   missing block. That is a normal close, not an error — reopen if needed.
 
-## Drive the pane
+## Drive the pane: native control first
 
-Never steer docp by typing into the agent's pane. Target the preview block:
+`docp-pane.sh open` gives the pane a control socket and every command below
+talks to it through `docp ctl` — no keystrokes, no guessing from a screen
+capture. Use keys only for things the protocol does not cover (user-like
+scrolling, quitting) and never type into the agent's own pane.
+
+```sh
+S=~/.agents/skills/docp-preview/scripts/docp-pane.sh
+$S goto paper.pdf --page 12                # PDF page, 1-based
+$S goto paper.pdf --page 12 --pos 0.35     # 35 % down that page
+$S goto notes.md --line 240                # Markdown source line
+$S state paper.pdf                          # JSON: page/pages/pos/highlights…
+$S state notes.md                           # JSON: line/row/percent/highlights
+$S reload paper.pdf                         # reopen in place
+```
+
+`goto`/`state` reply with one JSON line on stdout and exit non-zero on an
+error. Markdown `goto --line` lands on the block that contains the line (the
+same approximation editor sync uses), not an exact row.
+
+### Tinted highlights
+
+`highlight` tints every match with a wash over the existing background — the
+text keeps its own colours. The colour is yours to choose; alpha is capped so
+the page stays readable:
+
+```sh
+$S highlight notes.md "TODO" --color "#f5a623"
+$S highlight paper.pdf "conclusion" --color "#7aa2f7" --alpha 0.18
+$S highlight notes.md --mark "error=#f7768e" --mark "warning=#e0af68"
+$S highlight paper.pdf "method" --no-jump   # tint without moving the viewport
+$S clear notes.md                            # drop every tint and search hit
+```
+
+- A `highlight` call replaces the previous set; send all `--mark`s together
+  rather than accumulating them.
+- Alpha defaults to `0.22` and is clamped to `0.05–0.45`; the Markdown view
+  mixes the colour into the cell background, and PDF tiles blend it into the
+  raster at that opacity. Avoid bright saturated colours at high alpha — the
+  point is a wash, not a highlighter pen.
+- Each `--mark` is `TEXT=#rrggbb`. Colours are hex (`#rgb` or `#rrggbb`).
+- `--case smart|sensitive|insensitive` applies to Markdown. MuPDF's PDF text
+  search is case-insensitive regardless; the ack says `"case":"insensitive"`.
+- `highlight` replies with the match count immediately; the pane re-rasterises
+  asynchronously, so `state` a moment later reports the settled `hits` per mark.
+- Tints sit under the `/` search highlight, so a user search stays visible.
+
+The raw protocol is a newline-delimited JSON line on the socket
+(`{"v":1,"type":"goto","page":12}`); `raw FILE JSON` forwards one verbatim.
+
+### Interactive keys (fallback)
 
 ```sh
 rex send-key -s "$REX_SESSION" -b "$pane" n          # PDF: next page
@@ -112,11 +168,8 @@ rex capture -s "$REX_SESSION" -b "$pane" --trim      # read the status bar
 rex zoom -s "$REX_SESSION" "$pane" --on              # temporarily maximize
 ```
 
-`send-key` lowercases letter names, so use `shift+g` for `G`. Verify state with
-`rex capture`: Markdown shows a heading/text screen, PDF shows
-`p 1/1 · 100% · tile 11ms` in the gutter status line, docp's error output means
-it failed. Free-form scroll keys (`j`, `d`, `]`) are better sent by the user;
-use keys yourself only for a concrete request ("go to page 12").
+`send-key` lowercases letter names, so use `shift+g` for `G`. Free-form scroll
+keys (`j`, `d`, `]`) are better left to the user.
 
 ## Options worth knowing
 
@@ -126,6 +179,9 @@ use keys yourself only for a concrete request ("go to page 12").
 | `--theme terminal\|dark\|light` | `terminal` follows Rex's palette; use `dark`/`light` if contrast looks wrong |
 | `--max-width N` | clamp the text column (cells) |
 | `--font-sans FILE` / `--font-sans-file PATH` | different heading font |
+| `--line N` | open Markdown at source line N (block granularity) |
+| `--highlight TEXT` | tint matches on open (same wash as `highlight`) |
+| `--control PATH` | control socket; the helper picks one automatically |
 | `--cat` | non-interactive styled text on stdout, markdown only |
 
 ## Troubleshooting
@@ -137,7 +193,10 @@ use keys yourself only for a concrete request ("go to page 12").
 | pane flashes and closes | docp exited: usually the path or the graphics check. Capture right after `--keep-open` or rerun in a shell pane to read the message. |
 | empty/garbled capture but docp is alive | images are sent out of band; text still captures fine. Judge success by the status bar, not by the image. |
 | PDF text extraction requested | not implemented (`pdf text output needs the text layer (M3)`); read the PDF another way and note the limitation. |
-| `--ipc` error | scroll sync is Markdown-only and needs an interactive preview; don't add it from an agent. |
+| `--ipc` error | editor scroll sync is Markdown-only and needs an interactive preview; agents should use `--control` instead. |
+| `no control socket for …` | the pane predates control support or was opened with `--no-control`: `open FILE --reopen`. |
+| tint looks too strong | lower `--alpha` (default 0.22, max 0.45) or pick a darker colour. |
+| `docp ctl` times out | the preview is wedged or was opened without `--control`; check `state`, then `reload` or `--reopen`. |
 
 ## Report to the user
 
