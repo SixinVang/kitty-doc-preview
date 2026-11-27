@@ -62,6 +62,37 @@ local function run_dir()
   return dir
 end
 
+--- Resolve the Rex session for this pane.
+---
+--- Rex versions differ: some export `REX_SESSION`, current ones only export
+--- `REX_BLOCK`. Ask the CLI for the block's `session_id` when the variable is
+--- missing, instead of refusing to open a preview inside a real Rex pane.
+local function rex_session()
+  local session = vim.env.REX_SESSION
+  if session and session ~= "" then
+    return session
+  end
+  local block = vim.env.REX_BLOCK
+  if not block or block == "" then
+    return nil
+  end
+  local ok, res = pcall(function()
+    return vim.system(
+      { "rex", "block", "inspect", block, "--json" },
+      { text = true }
+    ):wait()
+  end)
+  if not ok or not res or res.code ~= 0 then
+    return nil
+  end
+  local decoded
+  ok, decoded = pcall(vim.json.decode, res.stdout or "")
+  if ok and type(decoded) == "table" and decoded.session_id then
+    return decoded.session_id
+  end
+  return nil
+end
+
 local function window_for(buf)
   local win = vim.fn.bufwinid(buf)
   if win == -1 then
@@ -289,11 +320,11 @@ function M.open(buf)
   end
   M.close(buf)
 
-  local session = vim.env.REX_SESSION
+  local session = rex_session()
   local block = vim.env.REX_BLOCK
   if not session or not block then
     vim.notify(
-      "docp: this plugin currently requires Rex (REX_SESSION/REX_BLOCK are unset)",
+      "docp: requires Rex (REX_BLOCK is unset, or the Rex session could not be resolved)",
       vim.log.levels.ERROR
     )
     return

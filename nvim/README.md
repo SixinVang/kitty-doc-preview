@@ -5,8 +5,9 @@ bidirectional scroll sync.
 
 Requires Neovim 0.10+ (uses `vim.system`, `vim.uv`) and
 [Rex](https://github.com/tfcace/rex): the preview pane is opened with
-`rex split`, so `REX_SESSION` and `REX_BLOCK` must be set (they are inside a
-Rex terminal).
+`rex split`, so `REX_BLOCK` must be set (it is inside a Rex terminal).
+`REX_SESSION` is used when present; current Rex only exports `REX_BLOCK`, so
+the plugin resolves the session with `rex block inspect "$REX_BLOCK" --json`.
 
 ## Install
 
