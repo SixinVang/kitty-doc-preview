@@ -158,6 +158,11 @@ $S clear notes.md                            # drop every tint and search hit
 The raw protocol is a newline-delimited JSON line on the socket
 (`{"v":1,"type":"goto","page":12}`); `raw FILE JSON` forwards one verbatim.
 
+A preview opened from Neovim (`:DocpPreview`) accepts the same commands on its
+editor socket, `stdpath("run") .. "/docp-<bufnr>.sock"`. The buffer number is
+the one shown by `:echo bufnr()`; drive it with
+`docp ctl --socket <that path> state`, without disturbing scroll sync.
+
 ### Interactive keys (fallback)
 
 ```sh

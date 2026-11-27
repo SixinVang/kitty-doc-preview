@@ -56,6 +56,10 @@ require("docp").setup({ docp_bin = "docp" })
 | `:DocpPreview` | open a preview pane for the current buffer (closes a previous one) |
 | `:DocpClose` | close the pane, the socket and the IPC client |
 | `:DocpToggle` | preview if closed, close if open |
+| `:DocpGoto [line]` | scroll the preview to `line`, or to the cursor line |
+| `:DocpHighlight [text]` | tint `text` in the preview; without an argument use the Visual selection (one mark per non-empty line) or the word under the cursor |
+| `:DocpClear` | remove every preview highlight, including the search hit |
+| `:DocpState` | print the preview's page/line/highlight state as JSON |
 
 Opt-in: no preview opens automatically and no autocmds exist until
 `:DocpPreview`. Autocmds are buffer-local (`WinScrolled`, `CursorMoved`,
@@ -70,6 +74,8 @@ require("docp").setup({
   ratio = 50,          -- percent of the Rex split given to the preview
   debounce = 40,       -- ms between an editor scroll and its sync message
   takeover_ms = 120,   -- ms a preview-driven scroll suppresses editor echo
+  highlight_color = "#f5c451", -- :DocpHighlight tint colour (#rgb or #rrggbb)
+  highlight_alpha = 0.22,      -- wash opacity; docp caps it at 0.45
 })
 ```
 
@@ -90,6 +96,9 @@ require("docp").setup({
 ## Socket
 
 `vim.fn.stdpath("run") .. "/docp-<bufnr>.sock"` (short enough for the 104-byte
-Unix socket limit). docp is the server: it unlinks a stale socket at startup
-and removes it on exit; the plugin retries the connect for a few seconds while
+Unix socket limit). The same socket accepts the native control commands, so an
+agent can drive a preview opened from Neovim with
+`docp ctl --socket <that path> state` (or `goto`/`highlight`/`clear`) while the
+editor keeps its scroll sync. docp is the server: it unlinks a stale socket at
+startup and removes it on exit; the plugin retries the connect for a few seconds while
 docp starts.

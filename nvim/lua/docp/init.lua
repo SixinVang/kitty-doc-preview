@@ -19,6 +19,9 @@ local defaults = {
   debounce = 40,
   -- how long editor scrolls are ignored after applying a preview scroll, in ms
   takeover_ms = 120,
+  -- tint for :DocpHighlight; alpha is capped by docp at 0.45
+  highlight_color = "#f5c451",
+  highlight_alpha = 0.22,
 }
 
 local config = vim.deepcopy(defaults)
@@ -45,6 +48,21 @@ function M.bootstrap()
   vim.api.nvim_create_user_command("DocpToggle", function()
     M.toggle()
   end, { desc = "Toggle this buffer's docp preview pane" })
+  vim.api.nvim_create_user_command("DocpGoto", function(args)
+    M.goto(args.args)
+  end, { nargs = "?", desc = "Scroll the preview to LINE (default: cursor line)" })
+  vim.api.nvim_create_user_command("DocpHighlight", function(args)
+    M.highlight(args.args)
+  end, {
+    nargs = "?",
+    desc = "Tint TEXT (default: visual selection or word under cursor) in the preview",
+  })
+  vim.api.nvim_create_user_command("DocpClear", function()
+    M.clear()
+  end, { desc = "Clear every preview highlight, including the search hit" })
+  vim.api.nvim_create_user_command("DocpState", function()
+    M.state()
+  end, { desc = "Print the preview's page/line/highlight state as JSON" })
   vim.api.nvim_create_autocmd("VimLeavePre", {
     callback = function()
       M.close_all()
@@ -173,6 +191,11 @@ local function on_message(s, msg)
     send_sync(s.buf)
   elseif kind == "top" then
     apply_top(s.buf, msg.line)
+  elseif kind == "state" then
+    s.last_state = msg
+    vim.notify("docp: " .. vim.json.encode(msg), vim.log.levels.INFO)
+  elseif kind == "error" then
+    vim.notify("docp: " .. tostring(msg.message or "command failed"), vim.log.levels.ERROR)
   end
 end
 
@@ -385,6 +408,112 @@ function M.open(buf)
   sessions[buf] = s
   attach_autocmds(s)
   connect(buf)
+end
+
+--- A connected session for `buf`, or nil after telling the user why.
+local function ready_session(buf)
+  local s = sessions[buf]
+  if not s then
+    vim.notify("docp: no preview for this buffer (run :DocpPreview)", vim.log.levels.WARN)
+    return nil
+  end
+  if not s.ready then
+    vim.notify("docp: preview is not connected yet", vim.log.levels.WARN)
+    return nil
+  end
+  return s
+end
+
+--- Selected lines, trimmed and without empties, when called from Visual mode.
+local function visual_lines()
+  local mode = vim.fn.mode()
+  if not mode:match("[vV\22]") then
+    return nil
+  end
+  local ok, region = pcall(vim.fn.getregion, vim.fn.getpos("v"), vim.fn.getpos("."), {
+    type = mode,
+  })
+  if not ok or type(region) ~= "table" then
+    return nil
+  end
+  local out = {}
+  for _, line in ipairs(region) do
+    line = vim.trim(line)
+    if line ~= "" then
+      out[#out + 1] = line
+    end
+  end
+  return out
+end
+
+--- Scroll the preview to `line`, or to the cursor line.
+function M.goto(line)
+  local buf = vim.api.nvim_get_current_buf()
+  local s = ready_session(buf)
+  if not s then
+    return
+  end
+  local n = tonumber(line) or vim.fn.line(".")
+  send(s, { v = 1, type = "goto", line = n })
+end
+
+--- Tint `text` in the preview. Without an argument use the visual selection
+--- (one mark per non-empty line) or the word under the cursor.
+function M.highlight(text)
+  local buf = vim.api.nvim_get_current_buf()
+  local s = ready_session(buf)
+  if not s then
+    return
+  end
+  local texts = {}
+  if text and text ~= "" then
+    texts = { text }
+  else
+    texts = visual_lines() or {}
+    if #texts == 0 then
+      local word = vim.fn.expand("<cword>")
+      if word ~= "" then
+        texts = { word }
+      end
+    end
+  end
+  if #texts == 0 then
+    vim.notify(
+      "docp: nothing to highlight (select text or put the cursor on a word)",
+      vim.log.levels.WARN
+    )
+    return
+  end
+  local marks = {}
+  for _, t in ipairs(texts) do
+    marks[#marks + 1] = {
+      text = t,
+      color = config.highlight_color,
+      alpha = config.highlight_alpha,
+    }
+  end
+  send(s, { v = 1, type = "highlight", marks = marks, jump = false })
+end
+
+--- Remove agent tints and the search highlight.
+function M.clear()
+  local buf = vim.api.nvim_get_current_buf()
+  local s = ready_session(buf)
+  if not s then
+    return
+  end
+  send(s, { v = 1, type = "clear" })
+end
+
+--- Ask the preview for its state; the reply lands in `on_message` as a
+--- notification (and is kept in the session as `last_state`).
+function M.state()
+  local buf = vim.api.nvim_get_current_buf()
+  local s = ready_session(buf)
+  if not s then
+    return
+  end
+  send(s, { v = 1, type = "state" })
 end
 
 function M.close(buf)
