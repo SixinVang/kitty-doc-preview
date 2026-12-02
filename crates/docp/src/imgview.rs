@@ -18,7 +18,7 @@ struct Tile {
 
 pub struct Viewer {
     file: PathBuf,
-    src: image::DynamicImage,
+    src: render_img::Source,
     tiles: Vec<Tile>,
     rows_per_tile: u16,
     img_rows: u16,

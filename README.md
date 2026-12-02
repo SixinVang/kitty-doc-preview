@@ -54,7 +54,7 @@ binary. Uninstall with `rm ~/.local/bin/docp` and delete the clone.
 ## Usage
 
 ```sh
-docp image.png              # image viewer
+docp image.png              # image viewer (PNG/JPEG/GIF/WebP/SVG)
 docp notes.md               # markdown, re-renders on save
 docp paper.pdf              # PDF, fit-width, n/p pages, z/Z zoom
 docp --page 12 paper.pdf    # start on page 12
@@ -135,7 +135,9 @@ number sits in the left gutter and in the status bar.
   Only what a cell grid cannot express becomes pixels: H1/H2 display headings,
   Mermaid diagrams, and embedded images. Local images load from disk; `http:`
   and `https:` image URLs are fetched in the background (cached per URL, so
-  resizing re-lays out without another request).
+  resizing re-lays out without another request). Bitmap and SVG sources both
+  work, local or remote: SVG is kept as text and rasterised at the current
+  pane width, so vector diagrams stay sharp instead of being upscaled.
 - **Raw HTML, rendered not dumped.** The common subset becomes native blocks
   instead of tag soup: `<img>` (including remote `src`, and images inside
   `<a>`/`<picture>` wrappers), `<b>`/`<i>`/`<s>`/`<code>`/`<a href>`/`<br>`,

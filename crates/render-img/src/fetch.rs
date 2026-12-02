@@ -5,7 +5,6 @@
 //! and time-limited: a broken URL must not pin a worker or eat memory.
 
 use anyhow::{bail, Context, Result};
-use image::DynamicImage;
 use std::io::Read;
 use std::time::Duration;
 
@@ -26,8 +25,8 @@ pub fn is_remote(url: &str) -> bool {
     }
 }
 
-/// Download `url` and decode it into an image.
-pub fn load_url(url: &str) -> Result<DynamicImage> {
+/// Download `url` and decode it into an image (SVG included).
+pub fn load_url(url: &str) -> Result<crate::Source> {
     let body = download(url)?;
     crate::load_bytes(&body).with_context(|| format!("decode {url}"))
 }
