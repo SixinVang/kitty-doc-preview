@@ -9,3 +9,4 @@ license.workspace = true
 anyhow = { workspace = true }
 image = { workspace = true }
 kgp = { path = "../kgp" }
+ureq = { workspace = true }

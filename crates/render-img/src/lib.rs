@@ -10,6 +10,9 @@ use image::{
 };
 use std::path::Path;
 
+pub mod fetch;
+
+pub use fetch::is_remote;
 pub use kgp::MAX_TILE_ROWS;
 
 #[derive(Debug, Clone)]
@@ -38,6 +41,11 @@ pub fn load(path: &Path) -> Result<DynamicImage> {
         .context("sniff image format")?
         .decode()
         .with_context(|| format!("decode {}", path.display()))
+}
+
+/// Decode an image already in memory (a downloaded remote payload).
+pub fn load_bytes(data: &[u8]) -> Result<DynamicImage> {
+    image::load_from_memory(data).context("decode image data")
 }
 
 /// Lay out `img` for a viewport of `avail_cols` cells with `cell` pixels per

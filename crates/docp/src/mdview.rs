@@ -138,11 +138,28 @@ enum Ident {
 enum Job {
     Heading(raster::Heading),
     Diagram(Arc<Flat>, u16),
+    /// A Markdown image behind an `http(s):` URL. The payload is carried along
+    /// once downloaded so a resize can re-lay it out without another request.
+    RemoteImage {
+        url: String,
+        data: Option<Arc<Vec<u8>>>,
+        cols: u16,
+        cell: PixelCell,
+    },
+}
+
+enum Outcome {
+    Raster(Result<raster::Raster, String>),
+    Image {
+        url: String,
+        layout: Result<render_img::Layout, String>,
+        data: Option<Arc<Vec<u8>>>,
+    },
 }
 
 struct Done {
     key: u64,
-    result: Result<raster::Raster, String>,
+    result: Outcome,
 }
 
 pub struct App {
@@ -168,6 +185,11 @@ pub struct App {
     diagrams: HashMap<(u64, u32), Diagram>,
     media: HashMap<u64, Media>,
     img_blocks: HashMap<u64, ImgBlock>,
+    /// Payloads of remote images, keyed by URL, so a resize (or a second
+    /// reference to the same URL) re-lays out without another download.
+    remote_bytes: HashMap<String, Arc<Vec<u8>>>,
+    /// URLs that failed to fetch/decode; not retried while the view lives.
+    remote_failed: HashSet<String>,
     pending: HashSet<u64>,
     wanted: HashSet<u64>,
     stale: HashMap<Ident, u64>,
@@ -281,6 +303,8 @@ pub fn run(path: &Path, mut caps: Caps, theme: Theme, opts: Options<'_>) -> anyh
         diagrams: HashMap::new(),
         media: HashMap::new(),
         img_blocks: HashMap::new(),
+        remote_bytes: HashMap::new(),
+        remote_failed: HashSet::new(),
         pending: HashSet::new(),
         wanted: HashSet::new(),
         stale: HashMap::new(),
@@ -1026,6 +1050,8 @@ impl App {
         }
         self.media.clear();
         self.img_blocks.clear();
+        self.remote_bytes.clear();
+        self.remote_failed.clear();
         self.diagrams.clear();
         self.pele_tags.clear();
         self.pending.clear();
@@ -1370,10 +1396,15 @@ impl App {
             Kind::Image(url) => {
                 let ident = Ident::Image(*ordinal);
                 *ordinal += 1;
-                match self.load_image_block(&url, width, hash, used_images) {
-                    Some(block) => {
-                        stale.insert(ident, block);
-                        self.image_rows(block, width)
+                let block = if render_img::is_remote(&url) {
+                    self.remote_image_block(&url, width, used_images)
+                } else {
+                    self.load_image_block(&url, width, hash, used_images)
+                };
+                match block {
+                    Some(key) => {
+                        stale.insert(ident, key);
+                        self.image_rows(key, width)
                     }
                     None => self.text_rows(i, width, used_text),
                 }
@@ -1428,6 +1459,41 @@ impl App {
         let block = ImgBlock { tiles };
         self.img_blocks.insert(key, block);
         Some(key)
+    }
+
+    /// Fetch (once per URL) and lay out a remote image block. The work runs
+    /// on the raster pool; the block appears when `on_done` delivers it.
+    /// Returns the media key when it is already available.
+    fn remote_image_block(
+        &mut self,
+        url: &str,
+        width: usize,
+        used: &mut HashSet<u64>,
+    ) -> Option<u64> {
+        if self.remote_failed.contains(url) {
+            return None;
+        }
+        let mut h = Xxh3::new();
+        ("mdimg-url", url, width, self.cell).hash(&mut h);
+        let key = h.digest();
+        used.insert(key);
+        if self.img_blocks.contains_key(&key) {
+            return Some(key);
+        }
+        if self.settle_until.is_some() {
+            return None;
+        }
+        let data = self.remote_bytes.get(url).cloned();
+        self.want(
+            key,
+            Job::RemoteImage {
+                url: url.to_string(),
+                data,
+                cols: width as u16,
+                cell: self.cell,
+            },
+        );
+        None
     }
 
     fn resolve(&self, url: &str) -> Option<PathBuf> {
@@ -1541,12 +1607,41 @@ impl App {
         }
         self.pending.insert(key);
         let tx = self.done_tx.clone();
-        let cell = self.cell;
         let fg = self.theme.fg;
+        let cell = self.cell;
         rayon::spawn(move || {
             let result = match job {
-                Job::Heading(spec) => raster::heading(&spec, fg, cell).map_err(|e| e.to_string()),
-                Job::Diagram(flat, cols) => raster::diagram(&flat.svg, flat.w, flat.h, cell, cols),
+                Job::Heading(spec) => {
+                    Outcome::Raster(raster::heading(&spec, fg, cell).map_err(|e| e.to_string()))
+                }
+                Job::Diagram(flat, cols) => {
+                    Outcome::Raster(raster::diagram(&flat.svg, flat.w, flat.h, cell, cols))
+                }
+                Job::RemoteImage {
+                    url,
+                    data,
+                    cols,
+                    cell,
+                } => {
+                    let (bytes, fetched) = match data {
+                        Some(bytes) => (Ok(bytes), false),
+                        None => (render_img::fetch::download(&url).map(Arc::new), true),
+                    };
+                    let layout = match &bytes {
+                        Ok(bytes) => render_img::load_bytes(bytes)
+                            .map_err(|e| format!("decode {url}: {e:#}"))
+                            .and_then(|img| {
+                                render_img::layout(&img, (cell.w, cell.h), cols)
+                                    .map_err(|e| e.to_string())
+                            }),
+                        Err(e) => Err(format!("{e:#}")),
+                    };
+                    Outcome::Image {
+                        url,
+                        layout,
+                        data: bytes.ok().filter(|_| fetched),
+                    }
+                }
             };
             let _ = tx.send(Done { key, result });
         });
@@ -1555,11 +1650,21 @@ impl App {
     /// Returns true when the layout needs to change.
     fn on_done(&mut self, d: Done) -> bool {
         self.pending.remove(&d.key);
+        // Cache downloaded bytes even when the layout was dropped (a resize
+        // or a document switch won the race), so the retry hits the cache.
+        if let Outcome::Image {
+            url,
+            data: Some(bytes),
+            ..
+        } = &d.result
+        {
+            self.remote_bytes.insert(url.clone(), bytes.clone());
+        }
         if !self.wanted.contains(&d.key) {
             return false;
         }
         match d.result {
-            Ok(r) => {
+            Outcome::Raster(Ok(r)) => {
                 if let Some(dir) = std::env::var_os("DOCP_DUMP_RASTER") {
                     let _ = std::fs::write(
                         std::path::Path::new(&dir)
@@ -1579,8 +1684,36 @@ impl App {
                     },
                 );
             }
-            Err(e) => {
+            Outcome::Raster(Err(e)) => {
                 self.message = Some(format!("render failed: {e}"));
+                self.message_until = None;
+            }
+            Outcome::Image {
+                layout: Ok(lay),
+                ..
+            } => {
+                let tiles = lay
+                    .tiles
+                    .iter()
+                    .map(|t| Media {
+                        id: kgp::alloc_id(),
+                        cols: t.cols,
+                        rows: t.rows,
+                        placed: (t.cols, t.rows),
+                    })
+                    .collect::<Vec<_>>();
+                for (t, m) in lay.tiles.iter().zip(tiles.iter()) {
+                    kgp::transmit(&mut self.out, m.id, &t.png, m.cols, m.rows);
+                }
+                self.img_blocks.insert(d.key, ImgBlock { tiles });
+            }
+            Outcome::Image {
+                url,
+                layout: Err(e),
+                ..
+            } => {
+                self.remote_failed.insert(url.clone());
+                self.message = Some(format!("image failed: {e}"));
                 self.message_until = None;
             }
         }
@@ -2120,6 +2253,8 @@ mod tests {
             diagrams: HashMap::new(),
             media: HashMap::new(),
             img_blocks: HashMap::new(),
+            remote_bytes: HashMap::new(),
+            remote_failed: HashSet::new(),
             pending: HashSet::new(),
             wanted: HashSet::new(),
             stale: HashMap::new(),

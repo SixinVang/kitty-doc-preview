@@ -12,6 +12,8 @@ use std::ops::Range;
 use xxhash_rust::xxh3::xxh3_64;
 use yaml_rust2::{Yaml, YamlLoader};
 
+use crate::html;
+
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 pub struct Style {
     pub bold: bool,
@@ -132,7 +134,7 @@ pub fn slugify(title: &str) -> String {
 }
 
 /// Append the smallest unused `-N` suffix, like GitHub's anchor dedupe.
-fn dedupe(anchor: String, used: &mut HashSet<String>) -> String {
+pub(crate) fn dedupe(anchor: String, used: &mut HashSet<String>) -> String {
     if used.insert(anchor.clone()) {
         return anchor;
     }
@@ -183,6 +185,8 @@ struct Builder<'a> {
     image_chars: usize,
     code: Option<(String, String)>,
     html: Option<String>,
+    html_range: Option<Range<usize>>,
+    inline_code: u8,
     frontmatter: Option<String>,
     table: Option<Table>,
     top_range: Option<Range<usize>>,
@@ -211,6 +215,8 @@ pub fn parse(src: &str) -> Doc {
         image_chars: 0,
         code: None,
         html: None,
+        html_range: None,
+        inline_code: 0,
         frontmatter: None,
         table: None,
         top_range: None,
@@ -245,6 +251,16 @@ impl<'a> Builder<'a> {
         }
     }
 
+    /// Push a top-level block with an explicit source range (used when one
+    /// raw HTML block expands into several blocks).
+    fn push_src_node(&mut self, node: Node, range: Range<usize>) {
+        let end = range.end.min(self.src.len());
+        let start = range.start.min(end);
+        let range = start..end;
+        let hash = xxh3_64(self.src[range.clone()].as_bytes());
+        self.blocks.push(Block { hash, src: range, node });
+    }
+
     fn close_implicit_para(&mut self) {
         if matches!(self.inline, Some((InlineTarget::Para, _))) && self.table.is_none() {
             // Only implicit (tight list) paragraphs are still open here.
@@ -253,6 +269,19 @@ impl<'a> Builder<'a> {
                 self.push_node(Node::Para(spans), None);
             }
         }
+        self.reset_inline_html();
+    }
+
+    /// Inline HTML is not guaranteed to be balanced; do not let a stray
+    /// `<b>` or `<a>` style the rest of the document.
+    fn reset_inline_html(&mut self) {
+        self.bold = 0;
+        self.italic = 0;
+        self.strike = 0;
+        self.inline_code = 0;
+        self.links.clear();
+        self.images.clear();
+        self.para_image = None;
     }
 
     fn text(&mut self, text: &str, extra: Style) {
@@ -275,7 +304,7 @@ impl<'a> Builder<'a> {
             bold: self.bold > 0 || extra.bold,
             italic: self.italic > 0 || extra.italic,
             strike: self.strike > 0,
-            code: extra.code,
+            code: self.inline_code > 0 || extra.code,
             link: !self.links.is_empty() || extra.link,
         };
         let url = self.links.last().cloned();
@@ -325,6 +354,8 @@ impl<'a> Builder<'a> {
             Event::Html(t) | Event::InlineHtml(t) => {
                 if self.html.is_some() {
                     self.text(&t, Style::default());
+                } else {
+                    self.inline_html(&t);
                 }
             }
             Event::SoftBreak => self.text(" ", Style::default()),
@@ -342,6 +373,84 @@ impl<'a> Builder<'a> {
         }
     }
 
+    fn inline_html(&mut self, html: &str) {
+        for tok in html::tokens(html) {
+            match tok {
+                html::Token::Start {
+                    name,
+                    attrs,
+                    self_closing,
+                    ..
+                } => {
+                    if self_closing || html::is_void(&name) {
+                        self.inline_html_leaf(&name, &attrs);
+                        continue;
+                    }
+                    match name.as_str() {
+                        "b" | "strong" => self.bold = self.bold.saturating_add(1),
+                        "i" | "em" | "cite" | "var" | "dfn" => {
+                            self.italic = self.italic.saturating_add(1)
+                        }
+                        "s" | "del" | "strike" => self.strike = self.strike.saturating_add(1),
+                        "code" | "kbd" | "samp" | "tt" => {
+                            self.inline_code = self.inline_code.saturating_add(1)
+                        }
+                        "a" => {
+                            if let Some(href) =
+                                html::attr(&attrs, "href").filter(|h| !h.is_empty())
+                            {
+                                self.links.push(href.to_string());
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                html::Token::End { name, .. } => match name.as_str() {
+                    "b" | "strong" => self.bold = self.bold.saturating_sub(1),
+                    "i" | "em" | "cite" | "var" | "dfn" => {
+                        self.italic = self.italic.saturating_sub(1)
+                    }
+                    "s" | "del" | "strike" => self.strike = self.strike.saturating_sub(1),
+                    "code" | "kbd" | "samp" | "tt" => {
+                        self.inline_code = self.inline_code.saturating_sub(1)
+                    }
+                    "a" => {
+                        self.links.pop();
+                    }
+                    _ => {}
+                },
+                html::Token::Text { text, .. } => self.text(&text, Style::default()),
+            }
+        }
+    }
+
+    /// Void inline tags: `<br>` and `<img>`; everything else is ignored.
+    fn inline_html_leaf(&mut self, name: &str, attrs: &[(String, String)]) {
+        match name {
+            "br" => self.text("\n", Style::default()),
+            "img" => {
+                let Some(src) = html::attr(attrs, "src").filter(|s| !s.is_empty()) else {
+                    return;
+                };
+                let alt = html::attr(attrs, "alt").unwrap_or("");
+                let italic = Style {
+                    italic: true,
+                    ..Default::default()
+                };
+                // Mirror the Markdown image path: placeholder text keeps the
+                // paragraph non-empty, while `para_image` lets an image-only
+                // paragraph become a pixel block.
+                self.images.push(src.to_string());
+                self.text("[image: ", italic);
+                let label = if alt.trim().is_empty() { src } else { alt };
+                self.text(label, italic);
+                self.text("]", italic);
+                self.images.pop();
+            }
+            _ => {}
+        }
+    }
+
     fn start(&mut self, tag: Tag<'a>, range: Range<usize>) {
         let inline_tag = matches!(
             tag,
@@ -350,7 +459,7 @@ impl<'a> Builder<'a> {
         if !inline_tag && !matches!(tag, Tag::TableHead | Tag::TableRow | Tag::TableCell) {
             self.close_implicit_para();
             if self.at_top() {
-                self.top_range = Some(range);
+                self.top_range = Some(range.clone());
             }
         }
         match tag {
@@ -370,7 +479,10 @@ impl<'a> Builder<'a> {
                 };
                 self.code = Some((lang, String::new()));
             }
-            Tag::HtmlBlock => self.html = Some(String::new()),
+            Tag::HtmlBlock => {
+                self.html = Some(String::new());
+                self.html_range = Some(range);
+            }
             Tag::MetadataBlock(_) => self.frontmatter = Some(String::new()),
             Tag::List(start) => {
                 self.stack.push((Container::List(start), Vec::new()));
@@ -428,6 +540,7 @@ impl<'a> Builder<'a> {
                 self.para_image = None;
                 self.para_chars = 0;
                 self.image_chars = 0;
+                self.reset_inline_html();
             }
             TagEnd::Heading(_) => {
                 if let Some((InlineTarget::Heading(level), spans)) = self.inline.take() {
@@ -459,8 +572,27 @@ impl<'a> Builder<'a> {
                 }
             }
             TagEnd::HtmlBlock => {
-                if let Some(html) = self.html.take() {
-                    self.push_node(Node::Html(html), None);
+                if let Some(raw) = self.html.take() {
+                    let base = self.html_range.take().map_or(0, |r| r.start);
+                    // At the top level this block owns `top_range`; nested in
+                    // a list/quote the parent does, so only clear it then.
+                    let top = self.stack.len() == 1;
+                    if top {
+                        self.top_range = None;
+                    }
+                    // Raw HTML becomes real blocks (headings, images, tables,
+                    // …) so the rest of the pipeline can render it. Anything
+                    // unrenderable is dropped rather than shown as tag soup.
+                    let nodes = html::parse(&raw, &mut self.anchors);
+                    for (rel, node) in nodes {
+                        if top {
+                            let end = (base + rel.end).min(self.src.len());
+                            let start = (base + rel.start).min(end);
+                            self.push_src_node(node, start..end);
+                        } else {
+                            self.stack.last_mut().unwrap().1.push(node);
+                        }
+                    }
                 }
             }
             TagEnd::MetadataBlock(_) => {
@@ -890,5 +1022,126 @@ mod frontmatter_tests {
     fn a_rule_later_in_the_document_stays_a_rule() {
         let d = parse("intro\n\n---\n\nafter\n");
         assert!(d.blocks.iter().any(|b| matches!(b.node, Node::Rule)));
+    }
+}
+
+#[cfg(test)]
+mod html_tests {
+    use super::*;
+
+    #[test]
+    fn html_image_table_flattens_cells_in_order() {
+        let src = "<table align=\"center\">\n    <tr>\n        <td align=\"center\" width=50%>\n            <img width=\"1310\" height=\"888\" alt=\"VLM session with `llama cli`\" src=\"https://github.com/user-attachments/assets/88726b48\" />\n            <i>VLM session with <b>llama cli</b></i>\n        </td>\n        <td align=\"center\">\n            <img width=\"1392\" height=\"958\" alt=\"Llama Chat\" src=\"https://github.com/user-attachments/assets/b402f972\" />\n            <i>Llama Chat against <b>llama serve</b></i>\n        </td>\n    </tr>\n</table>\n";
+        let d = parse(src);
+        let kinds: Vec<&str> = d
+            .blocks
+            .iter()
+            .map(|b| match &b.node {
+                Node::Image { .. } => "image",
+                Node::Para(_) => "para",
+                _ => "other",
+            })
+            .collect();
+        assert_eq!(kinds, vec!["image", "para", "image", "para"]);
+        assert!(matches!(
+            &d.blocks[0].node,
+            Node::Image { url } if url.starts_with("https://github.com/user-attachments/assets/88726b48")
+        ));
+        let Node::Para(caption) = &d.blocks[1].node else {
+            panic!("{:?}", d.blocks[1].node)
+        };
+        assert_eq!(plain(caption), "VLM session with llama cli");
+        assert!(caption[0].style.italic);
+        assert!(caption.iter().any(|s| s.style.bold && s.text == "llama cli"));
+        // Every derived block hashes its own source slice.
+        for b in &d.blocks {
+            assert!(b.src.start < b.src.end);
+            assert_eq!(xxh3_64(src[b.src.clone()].as_bytes()), b.hash);
+        }
+    }
+
+    #[test]
+    fn html_text_table_becomes_a_real_table() {
+        let d = parse(
+            "<table>\n<thead><tr><th>Name</th><th align=\"right\">Value</th></tr></thead>\n<tbody>\n<tr><td>alpha</td><td>1</td></tr>\n<tr><td>beta</td><td>22</td></tr>\n</tbody>\n</table>\n",
+        );
+        match &d.blocks[0].node {
+            Node::Table { aligns, head, rows } => {
+                assert_eq!(aligns, &[Align::Left, Align::Right]);
+                assert_eq!(plain(&head[0]), "Name");
+                assert_eq!(rows.len(), 2);
+                assert_eq!(plain(&rows[1][0]), "beta");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn html_table_without_header_still_renders() {
+        let d = parse("<table><tr><td>a</td><td>b</td></tr></table>\n");
+        match &d.blocks[0].node {
+            Node::Table { head, rows, .. } => {
+                assert!(head.is_empty());
+                assert_eq!(rows.len(), 1);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn inline_html_images_become_pixel_blocks() {
+        let d = parse("<img src=\"shot.png\" alt=\"a shot\">\n");
+        assert!(matches!(&d.blocks[0].node, Node::Image { url } if url == "shot.png"));
+
+        let d = parse("see <img src=\"a.png\"> inline\n");
+        match &d.blocks[0].node {
+            Node::Para(spans) => assert!(plain(spans).contains("[image: a.png]")),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn inline_html_styles_and_links_apply() {
+        let d = parse("a <b>bold</b> and <i>italic</i> <a href=\"/x\">link</a>\n");
+        let Node::Para(spans) = &d.blocks[0].node else {
+            panic!("{:?}", d.blocks[0].node)
+        };
+        assert!(spans.iter().any(|s| s.style.bold && s.text == "bold"));
+        assert!(spans.iter().any(|s| s.style.italic && s.text == "italic"));
+        assert!(spans.iter().any(|s| s.url.as_deref() == Some("/x") && s.text == "link"));
+    }
+
+    #[test]
+    fn unknown_html_is_transparent_and_entities_decode() {
+        let d = parse("<div class=\"x\"><custom>a &amp; b</custom></div>\n");
+        let Node::Para(spans) = &d.blocks[0].node else {
+            panic!("{:?}", d.blocks[0].node)
+        };
+        assert_eq!(plain(spans), "a & b");
+    }
+
+    #[test]
+    fn malformed_html_still_yields_images() {
+        // Truncated documents are common: the closing `</table>` is missing
+        // and a stray `<table>` starts at the end. The reader must not lose
+        // the images that did parse.
+        let d = parse("<table>\n<tr><td><img src=\"a.png\"></td></tr>\n<table>\n");
+        assert!(
+            d.blocks
+                .iter()
+                .any(|b| matches!(&b.node, Node::Image { url } if url == "a.png")),
+            "{:?}",
+            d.blocks.iter().map(|b| &b.node).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn html_scripts_and_comments_are_dropped() {
+        let d = parse("<!-- note -->\n<script>alert(1)</script>\n<p>kept</p>\n");
+        assert_eq!(d.blocks.len(), 1, "{:?}", d.blocks.iter().map(|b| &b.node).collect::<Vec<_>>());
+        let Node::Para(spans) = &d.blocks[0].node else {
+            panic!("{:?}", d.blocks[0].node)
+        };
+        assert_eq!(plain(spans), "kept");
     }
 }

@@ -439,28 +439,31 @@ impl Ctx<'_> {
                 out.push(line);
             }
         };
-        emit_row(
-            head,
-            Attrs {
-                bold: true,
-                ..Default::default()
-            },
-            &mut out,
-        );
-        let mut rule = Line::default();
+        if !head.is_empty() {
+            emit_row(
+                head,
+                Attrs {
+                    bold: true,
+                    ..Default::default()
+                },
+                &mut out,
+            );
+        }
         let parts: Vec<String> = want.iter().map(|w| "─".repeat(*w)).collect();
+        let mut rule = Line::default();
         rule.cells.push(Cell {
             text: parts.join("─┼─"),
             attrs: border,
             url: None,
         });
+        // An HTML table without `<th>` has no header, but still gets a top
+        // rule so the block reads as a table.
         out.push(rule);
         for row in rows {
             emit_row(row, Attrs::default(), &mut out);
         }
         // Close the table with a rule so it does not look like loose text.
         let mut bottom = Line::default();
-        let parts: Vec<String> = want.iter().map(|w| "─".repeat(*w)).collect();
         bottom.cells.push(Cell {
             text: parts.join("─┴─"),
             attrs: border,

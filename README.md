@@ -133,7 +133,17 @@ number sits in the left gutter and in the status bar.
 - **Hybrid Markdown rendering.** Body text, lists, quotes, tables, links and
   highlighted code stay real terminal text — searchable, copyable, tmux-safe.
   Only what a cell grid cannot express becomes pixels: H1/H2 display headings,
-  Mermaid diagrams, and embedded images.
+  Mermaid diagrams, and embedded images. Local images load from disk; `http:`
+  and `https:` image URLs are fetched in the background (cached per URL, so
+  resizing re-lays out without another request).
+- **Raw HTML, rendered not dumped.** The common subset becomes native blocks
+  instead of tag soup: `<img>` (including remote `src`, and images inside
+  `<a>`/`<picture>` wrappers), `<b>`/`<i>`/`<s>`/`<code>`/`<a href>`/`<br>`,
+  headings, lists, block quotes, `<pre>` code, and `<table>`. Text-only tables
+  become real aligned tables; tables whose cells hold images (the usual
+  "screenshot side by side" README pattern) are flattened cell by cell so
+  every image still renders. `script`/`style`/`svg` content and comments are
+  dropped, and unclosed tags are tolerated.
 - **Links work like links.** `[text](#install)` jumps to that heading (GitHub
   slug rules, duplicate anchors get `-1`, `-2`, …), and
   `[text](docs/ARCH.md#54-editor)` opens that Markdown file in the same pane at
