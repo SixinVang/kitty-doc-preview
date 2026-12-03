@@ -512,9 +512,31 @@ impl Ctx<'_> {
                         let ww = w.width();
                         let space = pending_space.as_ref().map_or(0, |_| 1);
                         if col > 0 && col + space + ww > width {
+                            // 禁则: a closing mark must not start a line, so
+                            // carry the previous character down with it when
+                            // the pair fits in the new line.
+                            let mut carry = None;
+                            if ww <= width && starts_with_closing_punct(w) {
+                                if let Some(prev) = lines.last_mut() {
+                                    let last = prev.cells.last().and_then(|c| c.text.chars().last());
+                                    if last.is_some_and(|c| c.width().unwrap_or(0) + ww <= width)
+                                    {
+                                        carry = pop_last_char(prev);
+                                    }
+                                }
+                            }
+                            if carry.is_some()
+                                && lines.last().is_some_and(|l| l.cells.is_empty())
+                            {
+                                lines.pop();
+                            }
                             lines.push(Line::default());
                             col = 0;
                             pending_space = None;
+                            if let Some(c) = carry {
+                                col += display_width(&c.text);
+                                lines.last_mut().unwrap().cells.push(c);
+                            }
                         }
                         let line = lines.last_mut().unwrap();
                         if let Some(sp) = pending_space.take() {
@@ -522,36 +544,24 @@ impl Ctx<'_> {
                             col += 1;
                         }
                         if ww > width {
-                            // A word longer than the line: break it by cells.
-                            // CJK has no spaces, so this is the normal path for
-                            // Chinese text; keep closing punctuation off the
-                            // start of the next line (禁则处理).
-                            let mut chunk = String::new();
-                            for ch in w.chars() {
-                                let cw = ch.width().unwrap_or(0);
-                                // Hanging punctuation (禁则): never start a
-                                // line with a closing mark; let it overflow by
-                                // at most one column instead.
-                                if col + cw > width && !is_closing_punct(ch) {
-                                    let line = lines.last_mut().unwrap();
-                                    line.cells.push(Cell {
-                                        text: std::mem::take(&mut chunk),
-                                        attrs,
-                                        url: span.url.clone(),
-                                    });
+                            // A run without spaces, typically CJK mixed with
+                            // Latin. Break it by cells, but prefer the last
+                            // CJK boundary so Latin words are not chopped in
+                            // half (CJK has no spaces, so this is the normal
+                            // path for Chinese text).
+                            for (i, chunk) in break_word(w, width).into_iter().enumerate() {
+                                if i > 0 {
                                     lines.push(Line::default());
                                     col = 0;
                                 }
-                                chunk.push(ch);
-                                col += cw;
+                                col += display_width(&chunk);
+                                lines.last_mut().unwrap().cells.push(Cell {
+                                    text: chunk,
+                                    attrs,
+                                    url: span.url.clone(),
+                                });
                             }
-                            lines.last_mut().unwrap().cells.push(Cell {
-                                text: chunk,
-                                attrs,
-                                url: span.url.clone(),
-                            });
                         } else {
-                            let line = lines.last_mut().unwrap();
                             match line.cells.last_mut() {
                                 Some(last) if last.attrs == attrs && last.url == span.url => {
                                     last.text.push_str(w)
@@ -620,6 +630,104 @@ fn clip(s: &str, max: usize) -> String {
         col += w;
     }
     out.push('…');
+    out
+}
+
+/// Remove and return the last character of a rendered line, keeping its
+/// style. Used for 禁则 handling across a line break.
+fn pop_last_char(line: &mut Line) -> Option<Cell> {
+    let cell = line.cells.last_mut()?;
+    let ch = cell.text.pop()?;
+    let mut moved = cell.clone();
+    moved.text = ch.to_string();
+    if cell.text.is_empty() {
+        line.cells.pop();
+    }
+    Some(moved)
+}
+
+fn starts_with_closing_punct(w: &str) -> bool {
+    w.chars().next().is_some_and(is_closing_punct)
+}
+
+/// Whether `ch` is CJK (including kana, Hangul and fullwidth punctuation).
+/// Those are valid break points; breaking at the last one keeps neighbouring
+/// Latin words intact.
+fn is_cjk(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{1100}'..='\u{11FF}'
+            | '\u{2E80}'..='\u{2FFF}'
+            | '\u{3000}'..='\u{303F}'
+            | '\u{3040}'..='\u{30FF}'
+            | '\u{3130}'..='\u{318F}'
+            | '\u{3400}'..='\u{4DBF}'
+            | '\u{4E00}'..='\u{9FFF}'
+            | '\u{F900}'..='\u{FAFF}'
+            | '\u{FF00}'..='\u{FFEF}'
+            | '\u{20000}'..='\u{2FA1F}'
+    )
+}
+
+/// Split a no-whitespace run into chunks of at most `width` cells. Prefers
+/// breaking after the last CJK character, and moves a character down rather
+/// than starting a line with a closing mark (禁则).
+fn break_word(w: &str, width: usize) -> Vec<String> {
+    let width = width.max(1);
+    let mut out: Vec<String> = Vec::new();
+    let mut buf: Vec<char> = Vec::new();
+    let mut col = 0usize;
+    for ch in w.chars() {
+        let cw = ch.width().unwrap_or(0);
+        if col + cw > width && !buf.is_empty() {
+            if is_closing_punct(ch) {
+                let last = *buf.last().unwrap();
+                let lw = last.width().unwrap_or(0);
+                if lw + cw <= width {
+                    buf.pop();
+                    if !buf.is_empty() {
+                        out.push(buf.iter().collect());
+                    }
+                    buf.clear();
+                    buf.push(last);
+                    col = lw;
+                } else {
+                    out.push(buf.iter().collect());
+                    buf.clear();
+                    col = 0;
+                }
+            } else if let Some(pos) = buf.iter().rposition(|c| is_cjk(*c)) {
+                if pos + 1 < buf.len() {
+                    let carry = buf.split_off(pos + 1);
+                    out.push(buf.iter().collect());
+                    buf = carry;
+                    col = buf.iter().map(|c| c.width().unwrap_or(0)).sum();
+                } else {
+                    out.push(buf.iter().collect());
+                    buf.clear();
+                    col = 0;
+                }
+            } else {
+                out.push(buf.iter().collect());
+                buf.clear();
+                col = 0;
+            }
+            // The carried remainder can still be wider than the line.
+            while col + cw > width && !buf.is_empty() {
+                out.push(buf.iter().collect());
+                buf.clear();
+                col = 0;
+            }
+        }
+        buf.push(ch);
+        col += cw;
+    }
+    if !buf.is_empty() {
+        out.push(buf.iter().collect());
+    }
+    if out.is_empty() {
+        out.push(String::new());
+    }
     out
 }
 
@@ -972,6 +1080,98 @@ mod frontmatter_tests {
         assert!(out.len() > 2, "{out:?}");
         for line in &out[2..out.len() - 1] {
             assert_eq!(&line[..value_col], " ".repeat(value_col), "{out:?}");
+        }
+    }
+}
+
+
+#[cfg(test)]
+mod wrap_cjk_tests {
+    use super::*;
+    use crate::doc;
+    use docmodel::Theme;
+
+    fn render(md: &str, width: usize) -> Vec<String> {
+        let theme = Theme::dark_default();
+        let ctx = Ctx { theme: &theme };
+        let d = doc::parse(md);
+        let mut out = Vec::new();
+        for (i, b) in d.blocks.iter().enumerate() {
+            if i > 0 {
+                out.push(String::new());
+            }
+            out.extend(
+                ctx.node(&b.node, width)
+                    .iter()
+                    .map(|l| l.cells.iter().map(|c| c.text.as_str()).collect::<String>()),
+            );
+        }
+        out
+    }
+
+    fn pipe_columns(line: &str) -> Vec<usize> {
+        let mut col = 0;
+        let mut out = Vec::new();
+        for ch in line.chars() {
+            if ch == '│' {
+                out.push(col);
+            }
+            col += docmodel::char_cols(ch);
+        }
+        out
+    }
+
+    #[test]
+    fn cjk_punctuation_is_a_break_opportunity() {
+        // The run `V100、Titan` has no spaces. Breaking after the CJK
+        // punctuation keeps `Titan` whole instead of cutting it in half.
+        let out = render("Tesla V100、Titan V", 10);
+        assert_eq!(out, vec!["Tesla", "V100、", "Titan V"], "{out:?}");
+        // Same for Latin words separated by a full-width comma.
+        let out = render("Jetson AGX Xavier、Jetson Xavier NX", 12);
+        assert!(
+            out.iter().all(|l| !l.ends_with("Je") && !l.ends_with("Xavie")),
+            "split a Latin word: {out:?}"
+        );
+        assert!(out.iter().any(|l| l.ends_with('、')), "{out:?}");
+    }
+
+    #[test]
+    fn closing_punctuation_moves_a_character_down() {
+        // A closing mark may not start a line, and the moved pair must still
+        // fit the width.
+        let out = render("一二三四五六。七八", 8);
+        for line in &out {
+            assert!(
+                !line.starts_with(['。', '，', '、']),
+                "line starts with punctuation: {out:?}"
+            );
+            assert!(line.width() <= 8, "line overflows: {out:?}");
+        }
+    }
+
+    #[test]
+    fn cjk_table_columns_stay_aligned_while_wrapping() {
+        let md = "| compute capability | 架构 | 产品名 | CUDA toolkit |\n|---|---|---|---|\n| 7.0 (sm_70) | Volta | Tesla V100、Titan V | 9.0 到 12.9, 13.0 移除 |\n| 7.2 (sm_72) | Volta | Jetson AGX Xavier、Jetson Xavier NX | 10.0 到 12.9, 13.0 移除 |\n| 7.5 (sm_75) | Turing | Tesla T4、Quadro RTX、GeForce RTX 20 系、GTX 16 系 | 10.0 及以上 |\n";
+        for width in 20..=120 {
+            let lines = render(md, width);
+            let cols: Vec<Vec<usize>> = lines
+                .iter()
+                .map(|l| pipe_columns(l))
+                .filter(|p| !p.is_empty())
+                .collect();
+            let first = &cols[0];
+            for p in &cols {
+                assert_eq!(p, first, "column drift at width {width}:\n{lines:#?}");
+            }
+            let table_w = lines.iter().map(|l| l.width()).max().unwrap_or(0);
+            for line in &lines {
+                assert_eq!(
+                    line.width(),
+                    table_w,
+                    "ragged table at width {width}: {line:?}\n{lines:#?}"
+                );
+            }
         }
     }
 }
