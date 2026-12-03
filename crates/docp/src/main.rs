@@ -3,6 +3,7 @@ mod cat;
 mod clipboard;
 mod config;
 mod ctl;
+mod docparse;
 mod imgview;
 mod input;
 mod ipc;
@@ -24,7 +25,7 @@ use std::path::PathBuf;
 #[command(
     name = "docp",
     version,
-    about = "Preview PDFs, images and Markdown in kitty-graphics terminals (Rex)"
+    about = "Preview PDFs, images, Markdown and reStructuredText in kitty-graphics terminals (Rex)"
 )]
 struct Cli {
     /// File to preview
@@ -65,16 +66,16 @@ struct Cli {
     /// PDF page to start on (1-based)
     #[arg(long, value_name = "N")]
     page: Option<usize>,
-    /// Markdown source line to scroll to (1-based)
+    /// Flow-document source line to scroll to (1-based)
     #[arg(long, value_name = "N")]
     line: Option<usize>,
     /// Tint every match of TEXT on open (PDF and Markdown)
     #[arg(long, value_name = "TEXT")]
     highlight: Option<String>,
-    /// Unix socket for editor scroll sync (Markdown only)
+    /// Unix socket for editor scroll sync (Markdown/reStructuredText only)
     #[arg(long, value_name = "PATH")]
     ipc: Option<PathBuf>,
-    /// Unix socket for agent control (goto/highlight/state, PDF and Markdown)
+    /// Unix socket for agent control (goto/highlight/state, PDF and flow documents)
     #[arg(long, value_name = "PATH")]
     control: Option<PathBuf>,
     #[command(subcommand)]
@@ -100,7 +101,7 @@ impl CaseChoice {
 
 #[derive(Subcommand)]
 enum CtlCmd {
-    /// Put a PDF page, or a Markdown source line, at the top
+    /// Put a PDF page, or a flow-document source line, at the top
     Goto {
         /// 1-based PDF page
         #[arg(long, value_name = "N")]
@@ -108,7 +109,7 @@ enum CtlCmd {
         /// Fraction of the page height to land on (0.0–1.0)
         #[arg(long, value_name = "FRAC")]
         pos: Option<f32>,
-        /// 1-based Markdown source line
+        /// 1-based flow-document source line
         #[arg(long, value_name = "N")]
         line: Option<usize>,
     },
@@ -251,19 +252,19 @@ fn main() -> Result<()> {
     let theme = resolve_theme(config.theme.name.as_deref(), &caps)?;
     let kind = caps::kind(&file);
     if cli.ipc.is_some() && kind != caps::Kind::Markdown {
-        bail!("--ipc (editor scroll sync) is only supported for Markdown previews");
+        bail!("--ipc (editor scroll sync) is only supported for Markdown/reStructuredText previews");
     }
     if cli.line.is_some() && kind != caps::Kind::Markdown {
-        bail!("--line is only supported for Markdown previews; use --page for PDFs");
+        bail!("--line is only supported for Markdown/reStructuredText previews; use --page for PDFs");
     }
     if cli.page.is_some() && kind != caps::Kind::Pdf {
         bail!("--page is only supported for PDF previews; use --line for Markdown");
     }
     if cli.highlight.is_some() && kind == caps::Kind::Image {
-        bail!("--highlight is only supported for Markdown and PDF previews");
+        bail!("--highlight is only supported for flow-document and PDF previews");
     }
     if cli.control.is_some() && kind == caps::Kind::Image {
-        bail!("--control is only supported for Markdown and PDF previews");
+        bail!("--control is only supported for flow-document and PDF previews");
     }
     if cli.cat || !std::io::stdout().is_terminal() {
         if cli.ipc.is_some() || cli.control.is_some() || cli.highlight.is_some() {

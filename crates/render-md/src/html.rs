@@ -646,14 +646,14 @@ fn collapse_ws(text: &str) -> String {
         if c.is_whitespace() {
             space = true;
         } else {
-            if space && !out.is_empty() {
+            if space {
                 out.push(' ');
             }
             space = false;
             out.push(c);
         }
     }
-    if space {
+    if space && !out.is_empty() {
         out.push(' ');
     }
     out

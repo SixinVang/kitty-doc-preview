@@ -1,13 +1,13 @@
 # docp
 
-Preview PDFs, images and Markdown in terminals that speak the
+Preview PDFs, images, Markdown and reStructuredText in terminals that speak the
 [kitty graphics protocol](https://sw.kovidgoyal.net/kitty/graphics-protocol/).
 Built for macOS + [Rex](https://github.com/tfcace/rex), zero external
 dependencies (no Node, no browser, no poppler).
 
 Source: <https://github.com/SixinVang/kitty-doc-preview>
 
-Status: **M3a** — images + Markdown (live preview, Neovim scroll sync) + PDF (paged, zoom, reload) + agent control socket (`goto`/`highlight`/`state`).
+Status: **M3b** — images + Markdown/reStructuredText (live preview, Neovim scroll sync) + PDF (paged, zoom, reload) + agent control socket (`goto`/`highlight`/`state`).
 
 ![Neovim on the left, docp previewing the same Markdown on the right](docs/nvim-with-docp.png)
 
@@ -56,6 +56,7 @@ binary. Uninstall with `rm ~/.local/bin/docp` and delete the clone.
 ```sh
 docp image.png              # image viewer (PNG/JPEG/GIF/WebP/SVG)
 docp notes.md               # markdown, re-renders on save
+docp docs/index.rst         # reStructuredText, same live preview
 docp paper.pdf              # PDF, fit-width, n/p pages, z/Z zoom
 docp --page 12 paper.pdf    # start on page 12
 docp --theme light notes.md # terminal (default) | dark | light
@@ -63,7 +64,7 @@ docp --cat notes.md         # plain styled output, no alt screen
 docp --info                 # print detected capabilities and config
 docp --ipc /tmp/p.sock n.md # also serve editor scroll sync (Neovim plugin)
 docp --control /tmp/d.sock paper.pdf  # serve agent control (goto/highlight/state)
-docp --line 240 notes.md    # open Markdown at source line 240
+docp --line 240 notes.md    # open a flow document at source line 240
 docp --highlight "TODO" notes.md      # tint matches on open
 ```
 
@@ -130,8 +131,15 @@ number sits in the left gutter and in the status bar.
 
 ## What it does
 
-- **Hybrid Markdown rendering.** Body text, lists, quotes, tables, links and
-  highlighted code stay real terminal text — searchable, copyable, tmux-safe.
+- **Markdown and reStructuredText.** `.rst`/`.rest` files get the same live
+  preview as Markdown. Sections, paragraphs with inline markup, bullet,
+  enumerated, definition and field lists, literal/code blocks, doctests, block
+  quotes, admonitions, transitions, grid and simple tables, images and
+  figures, raw HTML, hyperlink targets, substitutions, footnote definitions
+  and the common directives are all mapped onto the shared block model.
+- **Hybrid flow-document rendering.** Body text, lists, quotes, tables, links
+  and highlighted code stay real terminal text — searchable, copyable,
+  tmux-safe.
   Only what a cell grid cannot express becomes pixels: H1/H2 display headings,
   Mermaid diagrams, and embedded images. Local images load from disk; `http:`
   and `https:` image URLs are fetched in the background (cached per URL, so
@@ -201,7 +209,8 @@ number sits in the left gutter and in the status bar.
 
 ## Neovim + Rex: synced preview
 
-Edit Markdown in Neovim with a live docp pane beside it; scrolling in either
+Edit Markdown or reStructuredText in Neovim with a live docp pane beside it;
+scrolling in either
 pane follows the other. Requires Neovim 0.10+, a Rust toolchain and
 [Rex](https://github.com/tfcace/rex) (the pane is opened with `rex split`).
 
@@ -315,7 +324,7 @@ Typical agent use, after the skill loads:
 The pane is opened with `--focus=false` and a `docp: <basename>` label. Editing
 the file reloads it in place, so the agent saves instead of reopening. docp dies
 with `q` or when the pane is closed; PDF text extraction is not part of the
-skill because `--cat` only supports Markdown.
+skill because `--cat` only supports flow documents and images.
 
 ## Architecture
 

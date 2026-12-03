@@ -2,6 +2,7 @@
 //! images as kitty graphics with fixed width, PDFs not yet.
 
 use crate::caps::{Caps, Kind};
+use crate::links;
 use anyhow::Result;
 use docmodel::Theme;
 use render_md::{doc, text};
@@ -27,7 +28,11 @@ fn markdown(file: &Path, caps: &Caps, theme: &Theme, max_width: usize) -> Result
         DEFAULT_COLS
     };
     let width = avail.clamp(20, max_width.max(20));
-    let out = markdown_text(&src, theme, width);
+    let out = if links::is_rst(file) {
+        flow_text(&src, true, theme, width)
+    } else {
+        markdown_text(&src, theme, width)
+    };
     let mut o = std::io::stdout().lock();
     o.write_all(out.as_bytes())?;
     o.flush()?;
@@ -37,7 +42,16 @@ fn markdown(file: &Path, caps: &Caps, theme: &Theme, max_width: usize) -> Result
 /// Render Markdown to styled terminal text. Kept separate from I/O so the
 /// code-block highlighting path (including SGR output) is unit-testable.
 pub(crate) fn markdown_text(src: &str, theme: &Theme, width: usize) -> String {
-    let d = doc::parse(src);
+    flow_text(src, false, theme, width)
+}
+
+/// Render Markdown or reStructuredText to styled terminal text.
+pub(crate) fn flow_text(src: &str, rst: bool, theme: &Theme, width: usize) -> String {
+    let d = if rst {
+        render_md::rst::parse(src)
+    } else {
+        doc::parse(src)
+    };
     let ctx = text::Ctx { theme };
     let mut out = String::new();
     for (i, block) in d.blocks.iter().enumerate() {
@@ -98,6 +112,17 @@ mod tests {
         assert!(out.contains(" b"), "missing list item: {out:?}");
         assert!(!out.contains("---"), "raw delimiters leaked: {out:?}");
         assert!(out.contains("body"), "body lost: {out:?}");
+    }
+
+    #[test]
+    fn rst_renders_sections_lists_and_code() {
+        let theme = Theme::dark_default();
+        let src = "Title\n=====\n\n- one\n- two\n\n.. code-block:: rust\n\n   fn main() {}\n";
+        let out = flow_text(src, true, &theme, 80);
+        assert!(out.contains("Title"), "{out:?}");
+        assert!(out.contains("one") && out.contains("two"), "{out:?}");
+        assert!(out.contains("fn") && out.contains("main"), "{out:?}");
+        assert!(!out.contains("====="), "raw adornment leaked: {out:?}");
     }
 
     #[test]

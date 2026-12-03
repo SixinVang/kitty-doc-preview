@@ -6,7 +6,7 @@ use crate::input::Input;
 use crate::ipc::{self, Case, Command, Goto, Role};
 use crate::screen::{Frame, Screen};
 use crate::search::{self, Prompt, Step};
-use crate::{clipboard, links, srcmap};
+use crate::{clipboard, docparse, links, srcmap};
 use crossbeam_channel::{select, unbounded, Receiver, Sender};
 use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
@@ -1129,7 +1129,7 @@ impl App {
         let first = self.src_hash.is_none();
         self.src_hash = Some(hash);
         self.lines = srcmap::LineMap::new(&src);
-        let new = doc::parse(&src);
+        let new = docparse::parse(&self.path, &src);
 
         let at_bottom = !first && (self.follow || (self.top > 0 && self.top >= self.max_top()));
         let (anchor_block, offset) = self.anchor();

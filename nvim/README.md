@@ -1,7 +1,8 @@
 # docp.nvim
 
-Live [docp](../../README.md) Markdown preview in a Rex split, with
-bidirectional scroll sync.
+Live [docp](../../README.md) preview for Markdown and reStructuredText in a Rex
+split, with bidirectional scroll sync. Any file docp opens as a flow document
+(`.md`, `.markdown`, `.rst`, `.rest`) works; no extra configuration is needed.
 
 Requires Neovim 0.10+ (uses `vim.system`, `vim.uv`) and
 [Rex](https://github.com/tfcace/rex): the preview pane is opened with

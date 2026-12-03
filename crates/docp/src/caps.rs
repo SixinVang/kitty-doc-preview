@@ -291,7 +291,7 @@ pub fn kind(path: &std::path::Path) -> Kind {
         .map(|e| e.to_ascii_lowercase())
         .as_deref()
     {
-        Some("md" | "markdown" | "mdx" | "mdown" | "mkd") => Kind::Markdown,
+        Some("md" | "markdown" | "mdx" | "mdown" | "mkd" | "rst" | "rest") => Kind::Markdown,
         Some("pdf") => Kind::Pdf,
         _ => Kind::Image,
     }
@@ -320,6 +320,12 @@ mod tests {
         assert_eq!(pick_cell(Some((8, 16)), Some((40, 80))), Some((8, 16)));
         // x and y disagree by more than 35%: not a uniform scale.
         assert_eq!(pick_cell(Some((8, 16)), Some((8, 48))), Some((8, 16)));
+    }
+
+    #[test]
+    fn rst_is_a_flow_document() {
+        assert_eq!(kind(std::path::Path::new("a.rst")), Kind::Markdown);
+        assert_eq!(kind(std::path::Path::new("a.REST")), Kind::Markdown);
     }
 
     #[test]

@@ -199,7 +199,18 @@ pub fn is_markdown(path: &Path) -> bool {
             .and_then(|e| e.to_str())
             .map(|e| e.to_ascii_lowercase())
             .as_deref(),
-        Some("md" | "markdown" | "mdown" | "mkd" | "mkdn" | "mdx")
+        Some("md" | "markdown" | "mdown" | "mkd" | "mkdn" | "mdx" | "rst" | "rest")
+    )
+}
+
+/// Whether `path` is a reStructuredText document.
+pub fn is_rst(path: &Path) -> bool {
+    matches!(
+        path.extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .as_deref(),
+        Some("rst" | "rest")
     )
 }
 

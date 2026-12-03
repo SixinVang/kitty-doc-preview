@@ -1,12 +1,13 @@
 ---
 name: docp-preview
-description: Open Markdown, PDF or image files in a live docp preview pane inside Rex, and drive that pane natively (goto page/line, tinted highlights, state, close). Use when the user asks to show, preview, render or open a .md/.pdf/image document, or when a long report, wide table, Mermaid diagram or finished PDF is worth reviewing visually instead of as raw text.
+description: Open Markdown, reStructuredText, PDF or image files in a live docp preview pane inside Rex, and drive that pane natively (goto page/line, tinted highlights, state, close). Use when the user asks to show, preview, render or open a .md/.rst/.pdf/image document, or when a long report, wide table, Mermaid diagram or finished PDF is worth reviewing visually instead of as raw text.
 ---
 
 # docp preview panes
 
-`docp` is this project's terminal document viewer: it renders Markdown (text +
-pixel headings, tables, Mermaid, images), PDFs (paged, zoomable) and images
+`docp` is this project's terminal document viewer: it renders Markdown and
+reStructuredText (text + pixel headings, tables, Mermaid, images), PDFs
+(paged, zoomable) and images
 using the kitty graphics protocol. It must run **inside a terminal pane**, so in
 Rex the way to show a document is a `rex split` running docp, not a command in
 the agent's own pane.
@@ -17,7 +18,7 @@ Read `README.md` for keys, config and rendering behaviour.
 
 Use docp when:
 
-- the user says to open / show / preview / render a `.md`, `.pdf`, `.png`,
+- the user says to open / show / preview / render a `.md`, `.rst`, `.pdf`, `.png`,
   `.jpg`, `.gif`, `.webp`, or a path they call "the doc", "the report", "the
   spec", "the paper";
 - you just wrote or heavily edited a long Markdown document (report, design doc,
@@ -184,10 +185,10 @@ keys (`j`, `d`, `]`) are better left to the user.
 | `--theme terminal\|dark\|light` | `terminal` follows Rex's palette; use `dark`/`light` if contrast looks wrong |
 | `--max-width N` | clamp the text column (cells) |
 | `--font-sans FILE` / `--font-sans-file PATH` | different heading font |
-| `--line N` | open Markdown at source line N (block granularity) |
+| `--line N` | open a flow document (Markdown/RST) at source line N (block granularity) |
 | `--highlight TEXT` | tint matches on open (same wash as `highlight`) |
 | `--control PATH` | control socket; the helper picks one automatically |
-| `--cat` | non-interactive styled text on stdout, markdown only |
+| `--cat` | non-interactive styled text on stdout, flow documents and images only |
 
 ## Troubleshooting
 
@@ -198,7 +199,7 @@ keys (`j`, `d`, `]`) are better left to the user.
 | pane flashes and closes | docp exited: usually the path or the graphics check. Capture right after `--keep-open` or rerun in a shell pane to read the message. |
 | empty/garbled capture but docp is alive | images are sent out of band; text still captures fine. Judge success by the status bar, not by the image. |
 | PDF text extraction requested | not implemented (`pdf text output needs the text layer (M3)`); read the PDF another way and note the limitation. |
-| `--ipc` error | editor scroll sync is Markdown-only and needs an interactive preview; agents should use `--control` instead. |
+| `--ipc` error | editor scroll sync is Markdown/RST-only and needs an interactive preview; agents should use `--control` instead. |
 | `no control socket for …` | the pane predates control support or was opened with `--no-control`: `open FILE --reopen`. |
 | tint looks too strong | lower `--alpha` (default 0.22, max 0.45) or pick a darker colour. |
 | `docp ctl` times out | the preview is wedged or was opened without `--control`; check `state`, then `reload` or `--reopen`. |

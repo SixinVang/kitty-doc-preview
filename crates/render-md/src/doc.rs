@@ -64,6 +64,11 @@ pub enum Node {
         start: Option<u64>,
         items: Vec<Item>,
     },
+    /// A definition list entry: a term and its indented body.
+    Definition {
+        term: Vec<Span>,
+        body: Vec<Node>,
+    },
     /// A YAML frontmatter block (`---` delimited, at the top of the file),
     /// flattened to displayable key/value pairs.
     Frontmatter(Vec<Meta>),

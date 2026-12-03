@@ -1,6 +1,6 @@
 # docp 架构设计
 
-> kitty 图形协议终端（macOS + Rex）上的 PDF / 图片 / Markdown 预览器。
+> kitty 图形协议终端（macOS + Rex）上的 PDF / 图片 / Markdown / reStructuredText 预览器。
 > Rust 实现，大量代码继承自 tkmp（MIT，同作者生态）。
 > 因链接 mupdf（AGPL-3.0），本项目按 AGPL-3.0-or-later 开源（见根目录 LICENSE）。
 
@@ -43,9 +43,10 @@
 │                 CJK 折行/禁则/中西文间距 · 主题                 │
 ├───────────────┬────────────────────┬───────────────────────────┤
 │ render-md     │ render-img         │ render-pdf                │
-│ pulldown-cmark│ image 解码+缩放    │ mupdf 视口分块光栅化       │
-│ → 文本块(SGR) │ SVG→resvg          │ 文本层/大纲/链接/搜索      │
-│ Mermaid(QuickJS+resvg) │ 动图帧   │ 高亮矩形合成进 tile        │
+│ pulldown-cmark│ image/SVG 解码+缩放│ mupdf 视口分块光栅化       │
+│ + RST 解析    │ SVG→resvg          │ 文本层/大纲/链接/搜索      │
+│ → 文本块(SGR) │ 动图帧             │ 高亮矩形合成进 tile        │
+│ Mermaid(QuickJS+resvg) │                    │                           │
 │ 大字标题光栅   │                    │ LRU+相邻页预取            │
 │ 代码高亮(syntect+bat 语法) │ 公式(typst, M2+)                  │
 └───────────────┴────────────────────┴───────────────────────────┘

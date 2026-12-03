@@ -107,8 +107,28 @@ impl Ctx<'_> {
             }
             Node::Quote { alert, children } => self.quote(*alert, children, width),
             Node::List { start, items } => self.list(*start, items, width),
+            Node::Definition { term, body } => self.definition(term, body, width),
             Node::Table { aligns, head, rows } => self.table(aligns, head, rows, width),
         }
+    }
+
+    fn definition(&self, term: &[Span], body: &[Node], width: usize) -> Vec<Line> {
+        let mut out = Vec::new();
+        let mut term = term.to_vec();
+        for s in &mut term {
+            s.style.bold = true;
+        }
+        out.extend(self.wrap(&term, width, Attrs::default()));
+        let indent = 2;
+        let prefix = [Cell {
+            text: " ".repeat(indent),
+            attrs: Attrs::default(),
+            url: None,
+        }];
+        for line in self.children(body, width.saturating_sub(indent), false) {
+            out.push(Line::prefixed(&prefix, line));
+        }
+        out
     }
 
     fn children(&self, nodes: &[Node], width: usize, tight: bool) -> Vec<Line> {
