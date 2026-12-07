@@ -51,6 +51,11 @@ ln -sf "$PWD/target/release/docp" ~/.local/bin/docp   # or: cp ... /usr/local/bi
 Update with `git pull && cargo build --release`; the symlink picks up the new
 binary. Uninstall with `rm ~/.local/bin/docp` and delete the clone.
 
+If you copy the binary instead of symlinking it, remove the old file first
+(`rm -f ~/.local/bin/docp && cp target/release/docp ~/.local/bin/`). macOS
+caches the ad-hoc code signature per inode, so `cp -f` over a running install
+gets the new binary killed by AMFI (`Killed: 9`).
+
 ## Usage
 
 ```sh
