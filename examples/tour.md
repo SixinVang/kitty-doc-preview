@@ -94,6 +94,24 @@ sequenceDiagram
     T-->>U: 屏幕更新
 ```
 
+## 数学公式
+
+行间公式走像素（KaTeX 字体、矢量光栅）：
+
+$$
+\int_{-\infty}^{\infty} e^{-x^2}\,dx = \sqrt{\pi},
+\qquad
+\sum_{i=1}^{n} \frac{1}{i^2} = \frac{\pi^2}{6}
+$$
+
+$$
+\begin{pmatrix} a & b \\ c & d \end{pmatrix}
+\begin{pmatrix} x \\ y \end{pmatrix}
+= \lambda \begin{pmatrix} x \\ y \end{pmatrix}
+$$
+
+行内公式留在文本里，终端按 Unicode 近似：$E = mc^2$、$a_i$、$\frac{1}{2}$、$\sqrt{x+1}$。
+
 ## 内联样式
 
 **粗体**、*斜体*、~~删除线~~、`行内代码`、[链接](https://sw.kovidgoyal.net/kitty/graphics-protocol/)。

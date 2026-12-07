@@ -56,6 +56,43 @@ pub fn diagram(svg: &str, w: f64, h: f64, cell: Cell, avail_cols: u16) -> Result
     )
 }
 
+/// Scale from a formula's SVG user units to device pixels: an em comes out
+/// slightly smaller than a text cell so scripts and superscripts still fit
+/// inside a line.
+pub fn math_scale(cell: Cell) -> f64 {
+    cell.h as f64 * 0.92 / crate::math::FONT_SIZE
+}
+
+/// Size a formula takes in cells, and the scale to rasterize it at.
+pub fn math_cells(w: f64, h: f64, cell: Cell, avail_cols: u16) -> (u16, u16, f64) {
+    let (pw, ph) = (
+        w * crate::math::FONT_SIZE + 2.0 * crate::math::PADDING,
+        h * crate::math::FONT_SIZE + 2.0 * crate::math::PADDING,
+    );
+    let max_px = avail_cols as f64 * cell.w as f64;
+    let max_py = kgp::max_rows() as f64 * cell.h as f64;
+    let s = math_scale(cell)
+        .min(max_px / pw.max(1.0))
+        .min(max_py / ph.max(1.0));
+    let cols = ((pw * s) / cell.w as f64).ceil().max(1.0) as u16;
+    let rows = ((ph * s) / cell.h as f64).ceil().max(1.0) as u16;
+    (cols.min(avail_cols.max(1)), rows, s)
+}
+
+/// Rasterize a formula SVG (self-contained: glyphs are outlines, so the
+/// embedded font database is enough).
+pub fn math(svg: &str, w: f64, h: f64, cell: Cell, avail_cols: u16) -> Result<Raster, String> {
+    let (cols, rows, s) = math_cells(w, h, cell, avail_cols);
+    draw(
+        svg,
+        fonts::embedded(),
+        cols,
+        rows,
+        cell,
+        Transform::from_scale(s as f32, s as f32),
+    )
+}
+
 /// A heading laid out into lines that fit the available width.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Heading {
@@ -362,6 +399,28 @@ mod tests {
             .unwrap();
         assert_eq!(img.info().width, r.cols as u32 * CELL.w);
         assert_eq!(img.info().height, 2 * CELL.h);
+    }
+
+    #[test]
+    fn math_shrinks_to_fit_and_rasterizes() {
+        let f = crate::math::render(r"\frac{a}{b} = \sum_{i=1}^{n} x_i", true, Rgb(255, 255, 255))
+            .unwrap();
+        let (cols, rows, _) = math_cells(f.w, f.h, CELL, 200);
+        assert!(cols > 0 && rows > 0);
+        let r = math(&f.svg, f.w, f.h, CELL, 200).unwrap();
+        assert_eq!((r.cols, r.rows), (cols, rows));
+        let img = png::Decoder::new(std::io::Cursor::new(&r.png))
+            .read_info()
+            .unwrap();
+        assert_eq!(img.info().width, cols as u32 * CELL.w);
+        assert_eq!(img.info().height, rows as u32 * CELL.h);
+        // Something was actually drawn.
+        let mut reader = png::Decoder::new(std::io::Cursor::new(&r.png))
+            .read_info()
+            .unwrap();
+        let mut buf = vec![0; reader.output_buffer_size()];
+        reader.next_frame(&mut buf).unwrap();
+        assert!(buf.chunks_exact(4).any(|p| p[3] != 0), "blank formula");
     }
 
     #[test]

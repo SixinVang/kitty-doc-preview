@@ -82,6 +82,29 @@ impl Ctx<'_> {
             }
             Node::Code { lang, text } => self.code(lang, text, width),
             Node::Mermaid(text) => self.code("", text, width),
+            // Without pixels the formula is approximated with Unicode, indented
+            // like a display block so it still reads apart from the prose.
+            Node::Math { tex } => {
+                let spans = vec![Span {
+                    text: crate::math::plain(tex),
+                    style: Style::default(),
+                    url: None,
+                }];
+                let attrs = Attrs {
+                    fg: Some(t.palette[11]),
+                    ..Default::default()
+                };
+                let mut inner = self.wrap(&spans, width.saturating_sub(2), attrs);
+                let pad = [Cell {
+                    text: "  ".into(),
+                    attrs: Attrs::default(),
+                    url: None,
+                }];
+                for l in &mut inner {
+                    *l = Line::prefixed(&pad, l.clone());
+                }
+                inner
+            }
             Node::Html(html) => {
                 let attrs = Attrs {
                     fg: Some(t.muted()),
@@ -864,6 +887,19 @@ fn wrap_pieces(pieces: &[highlight::Piece], width: usize, base: Attrs) -> Vec<Li
 mod tests {
     use super::*;
     use crate::doc;
+
+    #[test]
+    fn math_falls_back_to_unicode() {
+        let theme = Theme::dark_default();
+        let ctx = Ctx { theme: &theme };
+        let node = Node::Math {
+            tex: r"\frac{a}{b} \le \infty".into(),
+        };
+        let lines = ctx.node(&node, 40);
+        let text: String = lines[0].cells.iter().map(|c| c.text.as_str()).collect();
+        assert!(text.contains("a/b ≤ ∞"), "{text}");
+        assert!(text.starts_with("  "), "display math is indented");
+    }
 
     fn render(md: &str, width: usize) -> Vec<String> {
         let theme = Theme::dark_default();

@@ -56,6 +56,10 @@ pub enum Node {
         text: String,
     },
     Mermaid(String),
+    /// Display math (`$$…$$`), typeset to pixels when graphics are available.
+    Math {
+        tex: String,
+    },
     Quote {
         alert: Option<Alert>,
         children: Vec<Node>,
@@ -203,6 +207,7 @@ pub fn parse(src: &str) -> Doc {
         | Options::ENABLE_STRIKETHROUGH
         | Options::ENABLE_TASKLISTS
         | Options::ENABLE_YAML_STYLE_METADATA_BLOCKS
+        | Options::ENABLE_MATH
         | Options::ENABLE_GFM;
     let mut b = Builder {
         src,
@@ -349,13 +354,11 @@ impl<'a> Builder<'a> {
                     ..Default::default()
                 },
             ),
-            Event::InlineMath(t) | Event::DisplayMath(t) => self.text(
-                &t,
-                Style {
-                    code: true,
-                    ..Default::default()
-                },
-            ),
+            Event::InlineMath(t) => {
+                let text = crate::math::plain(&t);
+                self.text(&text, Style::default());
+            }
+            Event::DisplayMath(t) => self.display_math(&t, range),
             Event::Html(t) | Event::InlineHtml(t) => {
                 if self.html.is_some() {
                     self.text(&t, Style::default());
@@ -375,6 +378,29 @@ impl<'a> Builder<'a> {
                 }
             }
             Event::FootnoteReference(t) => self.text(&format!("[{t}]"), Style::default()),
+        }
+    }
+
+    /// A display formula on its own is a block: it becomes a pixel block so
+    /// the typeset rendering is used. Mixed with text it falls back to an
+    /// inline approximation, since a row cannot hold both.
+    fn display_math(&mut self, tex: &str, range: Range<usize>) {
+        let alone = matches!(
+            self.inline.as_ref(),
+            Some((InlineTarget::Para, spans)) if spans.is_empty()
+        ) && self.table.is_none()
+            && self.code.is_none();
+        if alone {
+            self.inline = None;
+            self.push_node(
+                Node::Math {
+                    tex: tex.to_string(),
+                },
+                Some(range),
+            );
+        } else {
+            let text = crate::math::plain(tex);
+            self.text(&text, Style::default());
         }
     }
 
@@ -825,6 +851,27 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn display_math_is_a_block_of_its_own() {
+        let src = "before\n\n$$\n\\frac{a}{b} = \\sqrt{c}\n$$\n\nafter\n";
+        let d = parse(src);
+        assert_eq!(d.blocks.len(), 3, "{:?}", d.blocks);
+        assert!(matches!(&d.blocks[1].node, Node::Math { tex } if tex.contains("\\frac{a}{b}")));
+        // The block owns its own source range, so edits elsewhere do not
+        // invalidate the typeset formula.
+        assert!(d.blocks[1].src.start > 0 && d.blocks[1].src.end <= src.len());
+    }
+
+    #[test]
+    fn inline_math_stays_text() {
+        let d = parse("energy $E = mc^2$ here\n");
+        let Node::Para(spans) = &d.blocks[0].node else {
+            panic!("{:?}", d.blocks[0].node)
+        };
+        let text = plain(spans);
+        assert!(text.contains("E = mc²"), "{text}");
     }
 
     #[test]

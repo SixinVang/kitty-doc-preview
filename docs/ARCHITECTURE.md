@@ -77,6 +77,7 @@ kitty-doc-preview/
 | `src/fonts.rs` (168) | render-md(共享) | 内嵌字体 + fontdb 系统字体 |
 | `src/raster.rs` (205) | render-md | 大字标题、resvg 画布（cell 整数倍） |
 | `src/pele.rs`+`svgflat.rs` (341) | render-md | Mermaid（QuickJS 内嵌 Pele） |
+| `src/math.rs` (新增) | render-md | LaTeX：RaTeX 布局 → SVG（字形转路径）→ resvg；行内公式降级为 Unicode |
 | `src/doc.rs` (452) | render-md | 解析 → 块模型 |
 | `src/app.rs` (883) | docp | 事件循环/画笔/diff，改造支持 PagedView |
 | `src/bench.rs` (151) | docp | headless 计时 |
@@ -163,7 +164,7 @@ PNG/JPEG/WebP/GIF/BMP/TIFF + SVG（resvg）。
 | H1/H2 大字标题 | 像素（内嵌 Inter/系统 CJK 字体光栅） | ❌（可切 `--flat-headings`） |
 | 图片 | 像素（内容哈希缓存，宽度自适应） | ❌ |
 | Mermaid | 像素：Pele(QuickJS 内嵌) 布局 → resvg 光栅 | ❌ |
-| 数学公式 | M2+：typst → SVG → resvg | ❌ |
+| 数学公式 | 像素（行间 `$$…$$`/`.. math::`：RaTeX → SVG → resvg；行内 `$…$`/`:math:` 转 Unicode 文本） | 行内 ✅ / 行间 ❌ |
 
 要点：**默认路径是文本**，只有"等宽网格表达不了的东西"才进像素。md 编辑时块级 xxhash diff 保证只重光栅变化的块（tkmp 实测 19ms）。
 

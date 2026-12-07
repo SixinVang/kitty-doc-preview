@@ -141,11 +141,17 @@ number sits in the left gutter and in the status bar.
   and highlighted code stay real terminal text — searchable, copyable,
   tmux-safe.
   Only what a cell grid cannot express becomes pixels: H1/H2 display headings,
-  Mermaid diagrams, and embedded images. Local images load from disk; `http:`
+  Mermaid diagrams, display math, and embedded images. Local images load from disk; `http:`
   and `https:` image URLs are fetched in the background (cached per URL, so
   resizing re-lays out without another request). Bitmap and SVG sources both
   work, local or remote: SVG is kept as text and rasterised at the current
   pane width, so vector diagrams stay sharp instead of being upscaled.
+- **LaTeX formulas.** `$$…$$` in Markdown and `.. math::` in reStructuredText
+  are typeset by [RaTeX](https://github.com/erweixin/RaTeX) — KaTeX metrics,
+  fonts embedded as outlines — and drawn as pixels, following the ink color of
+  the theme. Inline math (`$x^2$`, `:math:`) stays terminal text approximated
+  in Unicode (`x²`, `a/b`, `√c`), so the paragraph remains searchable and
+  copyable; the same approximation is the fallback when graphics are off.
 - **Raw HTML, rendered not dumped.** The common subset becomes native blocks
   instead of tag soup: `<img>` (including remote `src`, and images inside
   `<a>`/`<picture>` wrappers), `<b>`/`<i>`/`<s>`/`<code>`/`<a href>`/`<br>`,
@@ -336,7 +342,7 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). Crates:
 | `termui` | /dev/tty, winsize ioctl, raw mode, timed query reads |
 | `docmodel` | `Row`/`Line`/`Cell` display model, SGR/OSC8 encoding, theme |
 | `render-img` | decode, viewport scale, cell-grid canvas, PNG tiles |
-| `render-md` | markdown blocks, text layout, syntect/two-face syntax highlight, big-type headings, Mermaid |
+| `render-md` | markdown blocks, text layout, syntect/two-face syntax highlight, big-type headings, Mermaid, LaTeX math |
 | `render-pdf` | MuPDF open/page geometry, clipped band rasterisation |
 | `docp` | CLI, screen painter, image view, markdown view, PDF view, cat mode |
 

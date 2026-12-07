@@ -474,6 +474,12 @@ fn push_reference(out: &mut Vec<Span>, text: &str, url: Option<String>) {
 }
 
 fn push_role(out: &mut Vec<Span>, text: &str, role: &str, ctx: &Ctx) {
+    // Formula text is LaTeX, not reST text: `\alpha` and `\\` must survive,
+    // so it skips the escape pass below.
+    if role == "math" {
+        emit(out, &crate::math::plain(text), Style::default(), None);
+        return;
+    }
     let text = unescape(text);
     let code = Style {
         code: true,
@@ -489,7 +495,7 @@ fn push_role(out: &mut Vec<Span>, text: &str, role: &str, ctx: &Ctx) {
     };
     match role {
         "code" | "literal" | "file" | "command" | "program" | "envvar" | "option" | "kbd"
-        | "samp" | "menuselection" | "guilabel" | "math" => emit(out, &text, code, None),
+        | "samp" | "menuselection" | "guilabel" => emit(out, &text, code, None),
         "emphasis" | "dfn" | "term" => emit(out, &text, italic, None),
         "strong" => emit(out, &text, bold, None),
         "ref" => {
@@ -945,9 +951,8 @@ impl<'a, 'c> P<'a, 'c> {
                     text: text.trim_end().to_string(),
                 })
             }
-            "math" => single(Node::Code {
-                lang: "math".into(),
-                text: text.trim_end().to_string(),
+            "math" => single(Node::Math {
+                tex: text.trim_end().to_string(),
             }),
             "image" => single(Node::Image {
                 url: args.trim().to_string(),
@@ -1925,6 +1930,22 @@ mod tests {
         assert!(spans
             .iter()
             .any(|s| s.url.as_deref() == Some("https://x") && s.text == "link"));
+    }
+
+    #[test]
+    fn math_directive_and_role() {
+        let n = nodes(
+            "Math block:\n\n.. math::\n\n   \\frac{a}{b} \\le \\sqrt{c}\n\nInline :math:`\\alpha^2` ends.\n",
+        );
+        assert!(
+            n.iter()
+                .any(|x| matches!(x, Node::Math { tex } if tex.contains("\\frac{a}{b}"))),
+            "{n:?}"
+        );
+        let text = n.iter().map(para_text).collect::<Vec<_>>().join("\n");
+        // The role content is LaTeX: `\alpha^2` becomes a Greek superscript,
+        // and the leading backslash is not an reST escape.
+        assert!(text.contains("α²"), "{text}");
     }
 
     #[test]

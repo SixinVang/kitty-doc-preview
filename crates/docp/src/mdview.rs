@@ -131,6 +131,7 @@ struct ImgBlock {
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Ident {
     Mermaid(usize),
+    Math(u64),
     Heading(u64),
     Image(usize),
 }
@@ -138,6 +139,8 @@ enum Ident {
 enum Job {
     Heading(raster::Heading),
     Diagram(Arc<Flat>, u16),
+    /// A typeset formula: SVG geometry in em plus the width it may use.
+    Math(Arc<Flat>, u16),
     /// A Markdown image behind an `http(s):` URL. The payload is carried along
     /// once downloaded so a resize can re-lay it out without another request.
     RemoteImage {
@@ -183,6 +186,9 @@ pub struct App {
     pele: pele::Pele,
     pele_tags: HashMap<u64, (u64, u32)>,
     diagrams: HashMap<(u64, u32), Diagram>,
+    /// Typeset formulas, keyed by source and ink color. Layout (the expensive
+    /// part before rasterization) is reused across repaints and resizes.
+    maths: HashMap<u64, Result<Arc<Flat>, String>>,
     media: HashMap<u64, Media>,
     img_blocks: HashMap<u64, ImgBlock>,
     /// Payloads of remote images, keyed by URL, so a resize (or a second
@@ -301,6 +307,7 @@ pub fn run(path: &Path, mut caps: Caps, theme: Theme, opts: Options<'_>) -> anyh
         pele,
         pele_tags: HashMap::new(),
         diagrams: HashMap::new(),
+        maths: HashMap::new(),
         media: HashMap::new(),
         img_blocks: HashMap::new(),
         remote_bytes: HashMap::new(),
@@ -1053,6 +1060,7 @@ impl App {
         self.remote_bytes.clear();
         self.remote_failed.clear();
         self.diagrams.clear();
+        self.maths.clear();
         self.pele_tags.clear();
         self.pending.clear();
         self.wanted.clear();
@@ -1219,6 +1227,7 @@ impl App {
         self.wanted.clear();
         let mut used_text = HashSet::new();
         let mut used_diagrams = HashSet::new();
+        let mut used_maths = HashSet::new();
         let mut used_images = HashSet::new();
         let mut ordinal = 0;
         for i in 0..self.doc.blocks.len() {
@@ -1237,6 +1246,7 @@ impl App {
                 &mut new_stale,
                 &mut used_text,
                 &mut used_diagrams,
+                &mut used_maths,
                 &mut used_images,
             ) {
                 rows.push(kind);
@@ -1247,6 +1257,7 @@ impl App {
         self.text_cache.retain(|k, _| used_text.contains(k));
         self.diagrams
             .retain(|k, d| used_diagrams.contains(k) || matches!(d, Diagram::Pending));
+        self.maths.retain(|k, _| used_maths.contains(k));
         // Drop block images that are gone, freeing their tiles in the terminal.
         let mut dropped_blocks = Vec::new();
         self.img_blocks.retain(|k, b| {
@@ -1288,6 +1299,7 @@ impl App {
         stale: &mut HashMap<Ident, u64>,
         used_text: &mut HashSet<(u64, usize)>,
         used_diagrams: &mut HashSet<(u64, u32)>,
+        used_maths: &mut HashSet<u64>,
         used_images: &mut HashSet<u64>,
     ) -> Vec<Row> {
         let block = &self.doc.blocks[i];
@@ -1297,6 +1309,7 @@ impl App {
                 Kind::Heading(*level, doc::plain(spans))
             }
             doc::Node::Mermaid(src) if self.graphics => Kind::Mermaid(src.clone()),
+            doc::Node::Math { tex } if self.graphics => Kind::Math(tex.clone()),
             doc::Node::Image { url } if self.graphics => Kind::Image(url.clone()),
             _ => Kind::Text,
         };
@@ -1391,6 +1404,75 @@ impl App {
                     });
                     out.push(Row::Text(l));
                 }
+                out
+            }
+            Kind::Math(src) => {
+                let ident = Ident::Math(hash);
+                let fg = self.theme.fg;
+                let mut h = Xxh3::new();
+                ("math", &src, fg).hash(&mut h);
+                let mkey = h.digest();
+                used_maths.insert(mkey);
+                self.maths.entry(mkey).or_insert_with(|| {
+                    render_md::math::render(&src, true, fg).map(|f| {
+                        let hash = xxh3_64(f.svg.as_bytes());
+                        Arc::new(Flat {
+                            svg: Arc::new(f.svg),
+                            w: f.w,
+                            h: f.h,
+                            hash,
+                        })
+                    })
+                });
+                let error = match self.maths.get(&mkey).cloned().unwrap() {
+                    Ok(flat) => {
+                        let (cols, rows, _) =
+                            raster::math_cells(flat.w, flat.h, self.cell, width as u16);
+                        let mut h = Xxh3::new();
+                        ("math-img", flat.hash, cols, rows, self.cell).hash(&mut h);
+                        let key = h.digest();
+                        if self.media.contains_key(&key) {
+                            stale.insert(ident, key);
+                            return self.image_rows(key, width);
+                        }
+                        self.want(key, Job::Math(flat, width as u16));
+                        if let Some(&old) = self
+                            .stale
+                            .get(&ident)
+                            .filter(|k| self.media.contains_key(k))
+                        {
+                            stale.insert(ident, old);
+                            return self.image_rows(old, width);
+                        }
+                        // Reserve the final height so nothing jumps when the
+                        // raster lands: the plain-text approximation fills it.
+                        let mut out = self.text_rows(i, width, used_text);
+                        out.truncate(rows as usize);
+                        while out.len() < rows as usize {
+                            out.push(Row::Text(Line::default()));
+                        }
+                        return out;
+                    }
+                    Err(e) => e,
+                };
+                let mut out = self.text_rows(i, width, used_text);
+                for r in &mut out {
+                    if let Row::Text(l) = r {
+                        for c in &mut l.cells {
+                            c.attrs.fg = Some(self.theme.muted());
+                        }
+                    }
+                }
+                let mut l = Line::default();
+                l.cells.push(Cell {
+                    text: format!("✗ {error}"),
+                    attrs: Attrs {
+                        fg: Some(self.theme.red()),
+                        ..Default::default()
+                    },
+                    url: None,
+                });
+                out.push(Row::Text(l));
                 out
             }
             Kind::Image(url) => {
@@ -1616,6 +1698,9 @@ impl App {
                 }
                 Job::Diagram(flat, cols) => {
                     Outcome::Raster(raster::diagram(&flat.svg, flat.w, flat.h, cell, cols))
+                }
+                Job::Math(flat, cols) => {
+                    Outcome::Raster(raster::math(&flat.svg, flat.w, flat.h, cell, cols))
                 }
                 Job::RemoteImage {
                     url,
@@ -2110,6 +2195,7 @@ impl App {
 enum Kind {
     Heading(u8, String),
     Mermaid(String),
+    Math(String),
     Image(String),
     Text,
 }
@@ -2251,6 +2337,7 @@ mod tests {
             pele: pele::Pele::spawn(pele_tx),
             pele_tags: HashMap::new(),
             diagrams: HashMap::new(),
+            maths: HashMap::new(),
             media: HashMap::new(),
             img_blocks: HashMap::new(),
             remote_bytes: HashMap::new(),
@@ -2287,6 +2374,58 @@ mod tests {
             last_emit: None,
             out: Vec::new(),
         }
+    }
+
+    fn test_screen() -> Screen {
+        let theme = Theme::dark_default();
+        let caps = Caps {
+            rows: 24,
+            cols: 80,
+            cell: (8, 16),
+            graphics: true,
+            placeholders: true,
+            file_transfer: false,
+            terminal_theme: theme.clone(),
+        };
+        Screen::new(caps, theme)
+    }
+
+    #[test]
+    fn math_block_reserves_its_raster_height() {
+        let mut app = test_app();
+        app.graphics = true;
+        app.doc = doc::parse("$$\n\\frac{a}{b} = \\sqrt{c}\n$$\n");
+        let mut screen = test_screen();
+        app.relayout(&mut screen);
+        assert_eq!(app.maths.len(), 1, "formula was typeset once");
+        let flat = app.maths.values().next().unwrap().as_ref().unwrap().clone();
+        let width = app.content_width() as u16;
+        let (_, rows, _) = raster::math_cells(flat.w, flat.h, app.cell, width);
+        assert!(rows > 0);
+        assert_eq!(
+            app.layout.len(),
+            rows as usize,
+            "the pending raster keeps its final height"
+        );
+    }
+
+    #[test]
+    fn math_block_without_graphics_is_unicode_text() {
+        let mut app = test_app();
+        app.graphics = false;
+        app.doc = doc::parse("$$\n\\frac{a}{b}\n$$\n");
+        let mut screen = test_screen();
+        app.relayout(&mut screen);
+        assert!(app.maths.is_empty());
+        let text: String = app
+            .layout
+            .iter()
+            .flat_map(|r| match r {
+                Row::Text(l) => l.cells.iter().map(|c| c.text.as_str()).collect::<Vec<_>>(),
+                Row::Image { .. } => Vec::new(),
+            })
+            .collect();
+        assert!(text.contains("a/b"), "{text}");
     }
 
     fn search_layout(needles: &[usize]) -> Vec<Row> {

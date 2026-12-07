@@ -1,6 +1,7 @@
 pub mod doc;
 pub mod fonts;
 pub mod highlight;
+pub mod math;
 mod html;
 pub mod pele;
 pub mod raster;
