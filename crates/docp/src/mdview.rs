@@ -128,19 +128,18 @@ struct ImgBlock {
     tiles: Vec<Media>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-enum Ident {
-    Mermaid(usize),
-    Math(u64),
-    Heading(u64),
-    Image(usize),
-}
-
 enum Job {
     Heading(raster::Heading),
     Diagram(Arc<Flat>, u16),
     /// A typeset formula: SVG geometry in em plus the width it may use.
     Math(Arc<Flat>, u16),
+    /// A local Markdown image. Decoding is kept off the main thread so a big
+    /// file full of screenshots does not stall the first frame.
+    LocalImage {
+        path: PathBuf,
+        cols: u16,
+        cell: PixelCell,
+    },
     /// A Markdown image behind an `http(s):` URL. The payload is carried along
     /// once downloaded so a resize can re-lay it out without another request.
     RemoteImage {
@@ -153,6 +152,8 @@ enum Job {
 
 enum Outcome {
     Raster(Result<raster::Raster, String>),
+    /// A local document image, already laid out and tile-encoded off-thread.
+    BlockImage(Result<render_img::Layout, String>),
     Image {
         url: String,
         layout: Result<render_img::Layout, String>,
@@ -179,8 +180,18 @@ pub struct App {
 
     top: usize,
     follow: bool,
+    /// Dense rows for the whole document. Blocks outside the loaded window
+    /// are kept as blank `heights[i]`-row placeholders so absolute row numbers
+    /// (and therefore scrolling) stay stable.
     layout: Vec<Row>,
     starts: Vec<usize>,
+    /// Rows each block occupies: measured once it has been laid out, estimated
+    /// from its parsed node before that.
+    heights: Vec<usize>,
+    /// Whether `layout` holds a block's real rows instead of placeholders.
+    loaded: Vec<bool>,
+    /// Rows must be discarded wholesale (width, cell size or content change).
+    blocks_stale: bool,
     text_cache: HashMap<(u64, usize), Arc<Vec<Line>>>,
 
     pele: pele::Pele,
@@ -196,9 +207,12 @@ pub struct App {
     remote_bytes: HashMap<String, Arc<Vec<u8>>>,
     /// URLs that failed to fetch/decode; not retried while the view lives.
     remote_failed: HashSet<String>,
+    /// Local image block keys that failed to decode; not retried either.
+    failed_images: HashSet<u64>,
     pending: HashSet<u64>,
     wanted: HashSet<u64>,
-    stale: HashMap<Ident, u64>,
+    /// Media key produced by each loaded block, by block index.
+    stale: HashMap<usize, u64>,
     done_tx: Sender<Done>,
 
     changed: HashMap<usize, Instant>,
@@ -303,6 +317,9 @@ pub fn run(path: &Path, mut caps: Caps, theme: Theme, opts: Options<'_>) -> anyh
         follow: false,
         layout: Vec::new(),
         starts: Vec::new(),
+        heights: Vec::new(),
+        loaded: Vec::new(),
+        blocks_stale: false,
         text_cache: HashMap::new(),
         pele,
         pele_tags: HashMap::new(),
@@ -312,6 +329,7 @@ pub fn run(path: &Path, mut caps: Caps, theme: Theme, opts: Options<'_>) -> anyh
         img_blocks: HashMap::new(),
         remote_bytes: HashMap::new(),
         remote_failed: HashSet::new(),
+        failed_images: HashSet::new(),
         pending: HashSet::new(),
         wanted: HashSet::new(),
         stale: HashMap::new(),
@@ -499,6 +517,7 @@ impl App {
                             };
                             screen.caps.cell = cell;
                             screen.invalidate();
+                            self.blocks_stale = true;
                         }
                     }
                 }
@@ -619,6 +638,7 @@ impl App {
                 self.settle_until = Some(Instant::now() + SETTLE);
                 self.cell_dirty = true;
                 self.selection = None;
+                self.blocks_stale = true;
                 *relayout = true;
                 false
             }
@@ -750,6 +770,11 @@ impl App {
     /// Re-derive hit rows after a relayout or reload. The current hit is kept
     /// when the same `(row, column)` still matches.
     fn recompute_matches(&mut self) {
+        if self.find.is_none() {
+            return;
+        }
+        // Search needs every line, including blocks scrolled out of memory.
+        self.ensure_all();
         let Some(find) = self.find.as_mut() else {
             return;
         };
@@ -769,6 +794,7 @@ impl App {
         }
         find.matches = matches;
         find.current = current.and_then(|p| find.matches.iter().position(|m| (m.row, m.from) == p));
+        self.prune_blocks();
     }
 
     /// Select and jump to the next hit in `forward` direction, wrapping.
@@ -851,12 +877,13 @@ impl App {
         Pos { row, col }
     }
 
-    fn selection_text(&self) -> Option<String> {
+    fn selection_text(&mut self) -> Option<String> {
         let sel = self.selection?;
         if sel.is_empty() {
             return None;
         }
         let (a, b) = sel.ordered();
+        self.ensure_rows(a.row, b.row);
         let width = self.content_width();
         let mut lines = Vec::new();
         for row in a.row..=b.row {
@@ -1069,6 +1096,8 @@ impl App {
         self.changed.clear();
         self.layout.clear();
         self.starts.clear();
+        self.heights.clear();
+        self.loaded.clear();
         self.doc = doc::Doc { blocks: Vec::new() };
         self.selection = None;
         self.mouse = None;
@@ -1165,6 +1194,7 @@ impl App {
             .unwrap_or(anchor_block.min(new.blocks.len().saturating_sub(1)));
         self.doc = new;
         self.selection = None;
+        self.blocks_stale = true;
         self.relayout(screen);
         self.restore_anchor(new_anchor, offset);
         if at_bottom {
@@ -1218,76 +1248,320 @@ impl App {
     }
 
     // ---- layout ----
+    //
+    // Only the blocks around the viewport are laid out. Every other block
+    // keeps its measured (or estimated) height as blank placeholder rows, so a
+    // large document opens and scrolls without rendering the whole file — and
+    // without keeping every heading raster or image tile in memory.
 
     fn relayout(&mut self, _screen: &mut Screen) {
         let width = self.content_width();
-        let mut rows = Vec::with_capacity(self.layout.len());
-        let mut starts = Vec::with_capacity(self.doc.blocks.len());
-        let mut new_stale = HashMap::new();
+        if self.blocks_stale || self.heights.len() != self.doc.blocks.len() {
+            self.reset_blocks(width);
+        }
+        self.ensure_window(true);
+        // Search and agent tints need every line; they lazily pull the whole
+        // document through the text layouter (and prune it back afterwards).
+        self.recompute_matches();
+        self.recompute_annos();
+        self.prune_blocks();
+    }
+
+    /// Discard every block's rows and rebuild heights from estimates. Called
+    /// on reload, resize and cell/font changes; `ensure_window` then re-lays
+    /// out whatever is visible.
+    fn reset_blocks(&mut self, width: usize) {
+        self.blocks_stale = false;
+        self.free_media();
+        self.stale.clear();
+        self.pending.clear();
         self.wanted.clear();
+        self.failed_images.clear();
+        self.text_cache.clear();
+        self.diagrams.clear();
+        self.maths.clear();
+        self.pele_tags.clear();
+        let graphics = self.graphics;
+        self.heights = self
+            .doc
+            .blocks
+            .iter()
+            .map(|b| estimate_rows(&b.node, width, graphics))
+            .collect();
+        self.loaded = vec![false; self.heights.len()];
+        self.layout.clear();
+        self.starts.clear();
+        let mut row = 0;
+        for i in 0..self.doc.blocks.len() {
+            let gap = self.gap(i);
+            self.layout
+                .extend(std::iter::repeat_with(|| Row::Text(Line::default())).take(gap));
+            row += gap;
+            self.starts.push(row);
+            let h = self.heights[i];
+            self.layout
+                .extend(std::iter::repeat_with(|| Row::Text(Line::default())).take(h));
+            row += h;
+        }
+    }
+
+    /// Blank separator rows before block `i`.
+    fn gap(&self, i: usize) -> usize {
+        if i == 0 {
+            0
+        } else if matches!(self.doc.blocks[i].node, doc::Node::Heading { .. }) {
+            // Headings get extra air above them so sections read apart.
+            2
+        } else {
+            1
+        }
+    }
+
+    fn total_rows(&self) -> usize {
+        match (self.starts.last(), self.heights.last()) {
+            (Some(start), Some(h)) => start + h,
+            _ => 0,
+        }
+    }
+
+    /// Lay out the blocks around the viewport and free the far ones. With
+    /// `rebuild`, blocks that are already loaded are laid out again (a raster
+    /// landed, or a reload/resize changed what they should look like).
+    fn ensure_window(&mut self, rebuild: bool) {
+        let n = self.doc.blocks.len();
+        if n == 0 {
+            self.layout.clear();
+            self.starts.clear();
+            self.loaded.clear();
+            self.heights.clear();
+            return;
+        }
+        if self.heights.len() != n || self.loaded.len() != n {
+            self.reset_blocks(self.content_width());
+        }
+        let width = self.content_width();
+        let h = self.view_height();
+        let total = self.total_rows();
+        self.top = self.top.min(total.saturating_sub(h));
+        let (anchor_block, anchor_off) = self.anchor();
+        let last_row = self.top + h;
+        let first = self.block_at(self.top);
+        let last = self.block_at((last_row + h).min(total.saturating_sub(1)));
+        for i in first..=last {
+            if rebuild || !self.loaded[i] {
+                self.load_block(i, width);
+            }
+        }
+        // Everything more than a few screens away is dropped from memory.
+        let keep_lo = self.top.saturating_sub(h * 3);
+        let keep_hi = (last_row + h * 3).min(total.saturating_sub(1));
+        let keep_first = self.block_at(keep_lo);
+        let keep_last = self.block_at(keep_hi);
+        for i in 0..n {
+            if self.loaded[i] && (i < keep_first || i > keep_last) {
+                self.unload_block(i);
+            }
+        }
+        self.prune_blocks();
+        self.restore_anchor(anchor_block, anchor_off);
+    }
+
+    /// Lay out every block (search and highlights need all lines). Heights stay
+    /// measured afterwards, so hits keep their absolute rows even when their
+    /// block is unloaded again.
+    fn ensure_all(&mut self) {
+        self.prepare_blocks();
+        let width = self.content_width();
+        for i in 0..self.doc.blocks.len() {
+            // Pixel blocks carry no searchable text; decoding every image in a
+            // large document just to scan it would defeat the point.
+            if !self.loaded[i] && !self.is_pixel_block(i) {
+                self.load_block(i, width);
+            }
+        }
+    }
+
+    /// Whether a block renders as pixels, so it contributes no text to a scan.
+    fn is_pixel_block(&self, i: usize) -> bool {
+        if !self.graphics {
+            return false;
+        }
+        match &self.doc.blocks[i].node {
+            doc::Node::Mermaid(_) | doc::Node::Math { .. } | doc::Node::Image { .. } => true,
+            doc::Node::Heading { level, spans, .. } => {
+                *level <= 2 && !doc::plain(spans).trim().is_empty()
+            }
+            _ => false,
+        }
+    }
+
+    /// Make sure the blocks covering rows `[first, last]` are laid out.
+    fn ensure_rows(&mut self, first: usize, last: usize) {
+        self.prepare_blocks();
+        if self.doc.blocks.is_empty() || self.layout.is_empty() {
+            return;
+        }
+        let width = self.content_width();
+        let first = first.min(self.layout.len() - 1);
+        let last = last.min(self.layout.len() - 1);
+        for i in self.block_at(first)..=self.block_at(last) {
+            if !self.loaded[i] {
+                self.load_block(i, width);
+            }
+        }
+    }
+
+    /// Reset per-block state when the document changed under us (a test or a
+    /// direct `doc` swap) instead of panicking on a length mismatch.
+    fn prepare_blocks(&mut self) {
+        if self.heights.len() != self.doc.blocks.len() || self.loaded.len() != self.doc.blocks.len()
+        {
+            self.reset_blocks(self.content_width());
+        }
+    }
+
+    fn load_block(&mut self, i: usize, width: usize) {
+        let mut stale = HashMap::new();
         let mut used_text = HashSet::new();
         let mut used_diagrams = HashSet::new();
         let mut used_maths = HashSet::new();
         let mut used_images = HashSet::new();
-        let mut ordinal = 0;
-        for i in 0..self.doc.blocks.len() {
-            if i > 0 {
-                rows.push(Row::Text(Line::default()));
-                // Headings get extra air above them so sections read apart.
-                if matches!(self.doc.blocks[i].node, doc::Node::Heading { .. }) {
-                    rows.push(Row::Text(Line::default()));
-                }
+        let rows = self.block_rows(
+            i,
+            width,
+            &mut stale,
+            &mut used_text,
+            &mut used_diagrams,
+            &mut used_maths,
+            &mut used_images,
+        );
+        self.stale.extend(stale);
+        self.set_block_rows(i, rows);
+    }
+
+    /// Replace block `i`'s slots, shifting the rows below (and `top`, when the
+    /// block sits above or across the viewport top) when its height changed.
+    fn set_block_rows(&mut self, i: usize, rows: Vec<Row>) {
+        let start = self.starts[i];
+        let old = self.heights[i];
+        let new = rows.len();
+
+        if new == old {
+            self.layout[start..start + old].clone_from_slice(&rows);
+        } else {
+            self.layout.splice(start..start + old, rows);
+            self.heights[i] = new;
+            let delta = new as isize - old as isize;
+            if start < self.top {
+                self.top = (self.top as isize + delta).max(0) as usize;
             }
-            starts.push(rows.len());
-            for kind in self.block_rows(
-                i,
-                width,
-                &mut ordinal,
-                &mut new_stale,
-                &mut used_text,
-                &mut used_diagrams,
-                &mut used_maths,
-                &mut used_images,
-            ) {
-                rows.push(kind);
+            for s in &mut self.starts[i + 1..] {
+                *s = (*s as isize + delta).max(0) as usize;
             }
         }
-        self.layout = rows;
-        self.starts = starts;
-        self.text_cache.retain(|k, _| used_text.contains(k));
+        self.loaded[i] = true;
+    }
+
+    /// Drop a block's rows but keep its measured height, so every row below
+    /// stays at the same absolute position.
+    fn unload_block(&mut self, i: usize) {
+        if !self.loaded[i] {
+            return;
+        }
+        let start = self.starts[i];
+        let h = self.heights[i];
+        for r in &mut self.layout[start..start + h] {
+            *r = Row::Text(Line::default());
+        }
+        self.loaded[i] = false;
+    }
+
+    /// Free text and pixel state that only loaded blocks reference.
+    fn prune_blocks(&mut self) {
+        let loaded = &self.loaded;
+        let mut hashes = HashSet::new();
+        for (i, b) in self.doc.blocks.iter().enumerate() {
+            if loaded.get(i).copied().unwrap_or(false) {
+                hashes.insert(b.hash);
+            }
+        }
+        self.text_cache.retain(|(h, _), _| hashes.contains(h));
+        // Typeset formulas and diagram SVGs are only kept for loaded blocks.
+        let width = self.content_width();
+        let max_css = if self.graphics {
+            Some(pele::layout_width(
+                (width as u32 * self.cell.w) as f64,
+                raster::diagram_scale(self.cell),
+            ))
+        } else {
+            None
+        };
+        let mut live_maths = HashSet::new();
+        let mut live_diagrams = HashSet::new();
+        for (i, b) in self.doc.blocks.iter().enumerate() {
+            if !loaded.get(i).copied().unwrap_or(false) {
+                continue;
+            }
+            match &b.node {
+                doc::Node::Math { tex } => {
+                    let mut h = Xxh3::new();
+                    ("math", tex, self.theme.fg).hash(&mut h);
+                    live_maths.insert(h.digest());
+                }
+                doc::Node::Mermaid(_) => {
+                    if let Some(max_css) = max_css {
+                        live_diagrams.insert((b.hash, max_css));
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.maths.retain(|k, _| live_maths.contains(k));
         self.diagrams
-            .retain(|k, d| used_diagrams.contains(k) || matches!(d, Diagram::Pending));
-        self.maths.retain(|k, _| used_maths.contains(k));
-        // Drop block images that are gone, freeing their tiles in the terminal.
+            .retain(|k, d| live_diagrams.contains(k) || matches!(d, Diagram::Pending));
+        self.stale
+            .retain(|i, _| loaded.get(*i).copied().unwrap_or(false));
+        let keep: HashSet<u64> = self.stale.values().copied().collect();
         let mut dropped_blocks = Vec::new();
         self.img_blocks.retain(|k, b| {
-            let keep = used_images.contains(k);
-            if !keep {
+            let live = keep.contains(k);
+            if !live {
                 dropped_blocks.push(b.tiles.iter().map(|m| m.id).collect::<Vec<_>>());
             }
-            keep
+            live
         });
         for ids in dropped_blocks {
             for id in ids {
                 kgp::delete(&mut self.out, id);
             }
         }
-        // Images neither shown nor kept as a stand-in are freed in the terminal.
-        let keep: HashSet<u64> = new_stale.values().copied().collect();
         let mut freed = Vec::new();
         self.media.retain(|k, m| {
-            let k = keep.contains(k);
-            if !k {
+            let live = keep.contains(k);
+            if !live {
                 freed.push(m.id);
             }
-            k
+            live
         });
         for id in freed {
             kgp::delete(&mut self.out, id);
         }
-        self.stale = new_stale;
-        self.recompute_matches();
-        self.recompute_annos();
+    }
+
+    /// Free every transmitted tile (reload and resize start from scratch).
+    fn free_media(&mut self) {
+        let mut out = std::mem::take(&mut self.out);
+        for m in self.media.values() {
+            kgp::delete(&mut out, m.id);
+        }
+        for block in self.img_blocks.values() {
+            for m in &block.tiles {
+                kgp::delete(&mut out, m.id);
+            }
+        }
+        self.media.clear();
+        self.img_blocks.clear();
+        self.out = out;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1295,8 +1569,7 @@ impl App {
         &mut self,
         i: usize,
         width: usize,
-        ordinal: &mut usize,
-        stale: &mut HashMap<Ident, u64>,
+        stale: &mut HashMap<usize, u64>,
         used_text: &mut HashSet<(u64, usize)>,
         used_diagrams: &mut HashSet<(u64, u32)>,
         used_maths: &mut HashSet<u64>,
@@ -1322,7 +1595,7 @@ impl App {
                 let mut h = Xxh3::new();
                 ("heading", &spec.lines, spec.level, self.cell, self.theme.fg).hash(&mut h);
                 let key = h.digest();
-                let ident = Ident::Heading(hash);
+                let ident = i;
                 if self.media.contains_key(&key) {
                     stale.insert(ident, key);
                     return self.image_rows(key, width);
@@ -1346,8 +1619,7 @@ impl App {
                 out
             }
             Kind::Mermaid(src) => {
-                let ident = Ident::Mermaid(*ordinal);
-                *ordinal += 1;
+                let ident = i;
                 let scale = raster::diagram_scale(self.cell);
                 let max_css = pele::layout_width((width as u32 * self.cell.w) as f64, scale);
                 let dkey = (hash, max_css);
@@ -1407,7 +1679,7 @@ impl App {
                 out
             }
             Kind::Math(src) => {
-                let ident = Ident::Math(hash);
+                let ident = i;
                 let fg = self.theme.fg;
                 let mut h = Xxh3::new();
                 ("math", &src, fg).hash(&mut h);
@@ -1476,8 +1748,7 @@ impl App {
                 out
             }
             Kind::Image(url) => {
-                let ident = Ident::Image(*ordinal);
-                *ordinal += 1;
+                let ident = i;
                 let block = if render_img::is_remote(&url) {
                     self.remote_image_block(&url, width, used_images)
                 } else {
@@ -1522,25 +1793,20 @@ impl App {
         if self.img_blocks.contains_key(&key) {
             return Some(key);
         }
-        let img = render_img::load(&path).ok()?;
-        let (cw, ch) = (self.cell.w, self.cell.h);
-        let lay = render_img::layout(&img, (cw, ch), width as u16).ok()?;
-        let tiles = lay
-            .tiles
-            .iter()
-            .map(|t| Media {
-                id: kgp::alloc_id(),
-                cols: t.cols,
-                rows: t.rows,
-                placed: (t.cols, t.rows),
-            })
-            .collect::<Vec<_>>();
-        for (t, m) in lay.tiles.iter().zip(tiles.iter()) {
-            kgp::transmit(&mut self.out, m.id, &t.png, m.cols, m.rows);
+        if self.failed_images.contains(&key) || self.settle_until.is_some() {
+            return None;
         }
-        let block = ImgBlock { tiles };
-        self.img_blocks.insert(key, block);
-        Some(key)
+        // Decoding a screenshot takes tens of milliseconds; do it on the pool
+        // so only the images actually in view are ever decoded.
+        self.want(
+            key,
+            Job::LocalImage {
+                path,
+                cols: width as u16,
+                cell: self.cell,
+            },
+        );
+        None
     }
 
     /// Fetch (once per URL) and lay out a remote image block. The work runs
@@ -1702,6 +1968,14 @@ impl App {
                 Job::Math(flat, cols) => {
                     Outcome::Raster(raster::math(&flat.svg, flat.w, flat.h, cell, cols))
                 }
+                Job::LocalImage { path, cols, cell } => Outcome::BlockImage(
+                    render_img::load(&path)
+                        .map_err(|e| format!("decode {}: {e:#}", path.display()))
+                        .and_then(|img| {
+                            render_img::layout(&img, (cell.w, cell.h), cols)
+                                .map_err(|e| e.to_string())
+                        }),
+                ),
                 Job::RemoteImage {
                     url,
                     data,
@@ -1773,24 +2047,18 @@ impl App {
                 self.message = Some(format!("render failed: {e}"));
                 self.message_until = None;
             }
+            Outcome::BlockImage(Ok(lay)) => {
+                self.adopt_block_image(d.key, lay);
+            }
+            Outcome::BlockImage(Err(e)) => {
+                self.failed_images.insert(d.key);
+                self.message = Some(format!("image failed: {e}"));
+                self.message_until = None;
+            }
             Outcome::Image {
-                layout: Ok(lay),
-                ..
+                layout: Ok(lay), ..
             } => {
-                let tiles = lay
-                    .tiles
-                    .iter()
-                    .map(|t| Media {
-                        id: kgp::alloc_id(),
-                        cols: t.cols,
-                        rows: t.rows,
-                        placed: (t.cols, t.rows),
-                    })
-                    .collect::<Vec<_>>();
-                for (t, m) in lay.tiles.iter().zip(tiles.iter()) {
-                    kgp::transmit(&mut self.out, m.id, &t.png, m.cols, m.rows);
-                }
-                self.img_blocks.insert(d.key, ImgBlock { tiles });
+                self.adopt_block_image(d.key, lay);
             }
             Outcome::Image {
                 url,
@@ -1803,6 +2071,23 @@ impl App {
             }
         }
         true
+    }
+
+    fn adopt_block_image(&mut self, key: u64, lay: render_img::Layout) {
+        let tiles = lay
+            .tiles
+            .iter()
+            .map(|t| Media {
+                id: kgp::alloc_id(),
+                cols: t.cols,
+                rows: t.rows,
+                placed: (t.cols, t.rows),
+            })
+            .collect::<Vec<_>>();
+        for (t, m) in lay.tiles.iter().zip(tiles.iter()) {
+            kgp::transmit(&mut self.out, m.id, &t.png, m.cols, m.rows);
+        }
+        self.img_blocks.insert(key, ImgBlock { tiles });
     }
 
     // ---- editor sync ----
@@ -1949,6 +2234,10 @@ impl App {
     }
 
     fn recompute_annos(&mut self) {
+        if self.annos.is_empty() {
+            return;
+        }
+        self.ensure_all();
         for anno in &mut self.annos {
             anno.matches.clear();
             for (row, r) in self.layout.iter().enumerate() {
@@ -1960,6 +2249,7 @@ impl App {
                 }
             }
         }
+        self.prune_blocks();
     }
 
     /// Move to the first annotated match, keeping a third of a screen of lead.
@@ -2054,6 +2344,7 @@ impl App {
     // ---- painting ----
 
     fn paint(&mut self, screen: &mut Screen) -> anyhow::Result<()> {
+        self.ensure_window(false);
         let h = self.view_height();
         self.top = self.top.min(self.max_top());
         let width = self.content_width();
@@ -2200,6 +2491,64 @@ enum Kind {
     Text,
 }
 
+/// Approximate height of a block, in rows, before it has been laid out. Only
+/// used for blocks outside the visible window; a block's real height replaces
+/// the estimate as soon as it is loaded.
+fn estimate_rows(node: &doc::Node, width: usize, graphics: bool) -> usize {
+    let width = width.max(1);
+    fn fit(cols: usize, width: usize) -> usize {
+        cols.div_ceil(width).max(1)
+    }
+    fn spans_width(spans: &[doc::Span]) -> usize {
+        spans.iter().map(|s| docmodel::display_width(&s.text)).sum()
+    }
+    fn nodes_rows(nodes: &[doc::Node], width: usize, graphics: bool) -> usize {
+        nodes
+            .iter()
+            .map(|n| estimate_rows(n, width, graphics))
+            .sum()
+    }
+    fn items_rows(items: &[doc::Item], width: usize, graphics: bool) -> usize {
+        items
+            .iter()
+            .map(|it| nodes_rows(&it.children, width, graphics))
+            .sum()
+    }
+    let rows = match node {
+        doc::Node::Heading { spans, .. } | doc::Node::Para(spans) => fit(spans_width(spans), width),
+        doc::Node::Image { .. } => {
+            if graphics {
+                8
+            } else {
+                1
+            }
+        }
+        doc::Node::Code { text, .. } => text.lines().count().max(1),
+        doc::Node::Mermaid(_) => {
+            if graphics {
+                10
+            } else {
+                fit(20, width)
+            }
+        }
+        doc::Node::Math { .. } => {
+            if graphics {
+                3
+            } else {
+                1
+            }
+        }
+        doc::Node::Quote { children, .. } => nodes_rows(children, width, graphics),
+        doc::Node::List { items, .. } => items_rows(items, width, graphics),
+        doc::Node::Definition { body, .. } => 1 + nodes_rows(body, width, graphics),
+        doc::Node::Frontmatter(meta) => meta.len() + 2,
+        doc::Node::Rule => 1,
+        doc::Node::Table { head, rows, .. } => head.len() + rows.len() + 1,
+        doc::Node::Html(html) => html.lines().count().max(1),
+    };
+    rows.max(1)
+}
+
 /// Whether a heading (already slugified `anchor` plus its plain title)
 /// matches a link fragment. GitHub strips a `user-content-` prefix on
 /// duplicate anchors, and hand-written anchors often use the raw title.
@@ -2310,15 +2659,20 @@ mod tests {
     }
 
     fn test_app() -> App {
+        test_app_done().0
+    }
+
+    /// An app plus the receiver its background jobs report to.
+    fn test_app_done() -> (App, Receiver<Done>) {
         let dir = std::env::temp_dir();
         let (fs_tx, _fs_rx) = unbounded::<Vec<PathBuf>>();
         let watcher = notify::recommended_watcher(move |_: notify::Result<notify::Event>| {
             let _ = fs_tx.send(Vec::new());
         })
         .unwrap();
-        let (done_tx, _done_rx) = unbounded();
+        let (done_tx, done_rx) = unbounded();
         let (pele_tx, _pele_rx) = unbounded();
-        App {
+        let app = App {
             name: "notes.md".into(),
             path: dir.join("notes.md"),
             src_hash: None,
@@ -2333,6 +2687,9 @@ mod tests {
             follow: false,
             layout: Vec::new(),
             starts: Vec::new(),
+            heights: Vec::new(),
+            loaded: Vec::new(),
+            blocks_stale: false,
             text_cache: HashMap::new(),
             pele: pele::Pele::spawn(pele_tx),
             pele_tags: HashMap::new(),
@@ -2342,6 +2699,7 @@ mod tests {
             img_blocks: HashMap::new(),
             remote_bytes: HashMap::new(),
             remote_failed: HashSet::new(),
+            failed_images: HashSet::new(),
             pending: HashSet::new(),
             wanted: HashSet::new(),
             stale: HashMap::new(),
@@ -2373,7 +2731,8 @@ mod tests {
             emit_at: None,
             last_emit: None,
             out: Vec::new(),
-        }
+        };
+        (app, done_rx)
     }
 
     fn test_screen() -> Screen {
@@ -2407,6 +2766,69 @@ mod tests {
             rows as usize,
             "the pending raster keeps its final height"
         );
+    }
+
+    #[test]
+    fn only_blocks_near_the_viewport_are_laid_out() {
+        let mut src = String::new();
+        for i in 0..500 {
+            src.push_str(&format!("paragraph {i}\n\n"));
+        }
+        let mut app = test_app();
+        app.doc = doc::parse(&src);
+        let mut screen = test_screen();
+        app.relayout(&mut screen);
+        assert_eq!(app.doc.blocks.len(), 500);
+        let loaded = app.loaded.iter().filter(|l| **l).count();
+        assert!(loaded < 100, "laid out {loaded} blocks at open");
+        assert!(app.layout.len() > 500, "the document keeps its full height");
+
+        // Jumping to the end releases the blocks that scrolled away.
+        app.top = app.max_top();
+        app.ensure_window(false);
+        assert!(!app.loaded[0], "the top block should be unloaded");
+        assert!(app.loaded[499], "the last block should be loaded");
+    }
+
+    #[test]
+    fn image_blocks_decode_off_thread_then_land_in_the_layout() {
+        // 1x1 transparent PNG.
+        const PNG: &[u8] = &[
+            137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1,
+            8, 6, 0, 0, 0, 31, 21, 196, 137, 0, 0, 0, 13, 73, 68, 65, 84, 120, 218, 99, 252, 207,
+            192, 80, 15, 0, 4, 133, 1, 128, 132, 169, 140, 33, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66,
+            96, 130,
+        ];
+        let dir = std::env::temp_dir().join(format!("docp-img-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("shot.png"), PNG).unwrap();
+        let path = dir.join("notes.md");
+        let src = "![shot](shot.png)\n";
+        std::fs::write(&path, src).unwrap();
+
+        let (mut app, done) = test_app_done();
+        app.graphics = true;
+        app.path = path;
+        app.doc = doc::parse(src);
+        let mut screen = test_screen();
+        app.relayout(&mut screen);
+        assert!(app.img_blocks.is_empty(), "decode must not run inline");
+
+        // The pool reports back; the next relayout adopts the tiles.
+        let d = done.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(app.on_done(d));
+        app.relayout(&mut screen);
+        assert_eq!(
+            app.img_blocks.len(),
+            1,
+            "image block was adopted: {:?}",
+            app.message
+        );
+        assert!(
+            app.layout.iter().any(|r| matches!(r, Row::Image { .. })),
+            "image rows replaced the text placeholder"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
