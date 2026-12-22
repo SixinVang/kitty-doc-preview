@@ -41,3 +41,28 @@ emoji_file = ""
 # Clamp for the text column, in terminal cells. Wide terminals get margins
 # instead of 200-character lines.
 max_width = 110
+
+[typst]
+# Search paths for the Typst preview (.typ files). Every key is optional and
+# empty by default; an older config without this section keeps working.
+#
+# Extra font directories or single font files made available to Typst. The
+# embedded Typst fonts (Libertinus Serif, New Computer Modern, DejaVu Sans
+# Mono) and the system font book are always used; list a directory here when
+# the document needs a font that is not installed system-wide. Paths are used
+# verbatim (no `~` expansion); a missing path is ignored, and a single file is
+# scanned through its parent directory.
+#   font_paths = ["/Users/me/Library/Fonts", "/opt/fonts/NotoSerifCJK.ttc"]
+font_paths = []
+
+# Local Typst package caches, laid out as the standard cache:
+#   <dir>/<namespace>/<name>/<version>
+# docp never downloads packages from the network, so an `@preview/...` import
+# only resolves when a matching directory exists under one of these paths.
+#   package_paths = ["/Users/me/Library/Caches/typst/packages"]
+package_paths = []
+
+# Directory relative paths (#include, #image, #read, relative imports) resolve
+# from. Left out, Typst uses the directory of the .typ file you opened. Paths
+# that escape the root are rejected.
+#   root = "/Users/me/src/project"
