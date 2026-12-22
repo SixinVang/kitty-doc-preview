@@ -1,21 +1,22 @@
 # docp 架构设计
 
-> kitty 图形协议终端（macOS + Rex）上的 PDF / 图片 / Markdown / reStructuredText 预览器。
+> kitty 图形协议终端（macOS + Rex）上的 PDF / 图片 / Markdown / reStructuredText / Typst 预览器。
 > Rust 实现，大量代码继承自 tkmp（MIT，同作者生态）。
-> 因链接 mupdf（AGPL-3.0），本项目按 AGPL-3.0-or-later 开源（见根目录 LICENSE）。
+> 因链接 mupdf（AGPL-3.0），本项目按 AGPL-3.0-or-later 开源（见根目录 LICENSE）；第三方组件清单见 THIRD_PARTY.md。
 
 ## 0. 目标与非目标
 
 **目标**
 - 在 Rex 分屏里跟随文件变化实时预览：`rex split -- docp plan.md`
-- 三种格式一个引擎：统一滚动 / 缩放 / 搜索 / 链接 / 复制体验
-- 零外部依赖：无 Node、无浏览器、无 poppler CLI、无系统字体要求（内嵌字体 + 系统字体兜底）
+- 一套引擎覆盖所有格式：PDF / 图片 / Markdown / reStructuredText / Typst 统一滚动 / 缩放 / 搜索 / 链接 / 复制体验
+- 零外部依赖：无 Node、无浏览器、无 poppler CLI、无系统字体要求（内嵌字体 + 系统字体兜底）、无 typst CLI
 - 性能预算：冷启动 < 100ms；翻页 < 50ms；纯滚动 < 8ms/帧；md 编辑到出帧 < 30ms
 
 **非目标（现阶段）**
 - tmux / Linux / Windows 支持（代码不主动排斥，但不投入）
 - EPUB / DJVU / office 文档
 - 编辑能力
+- Typst 包网络下载（`@preview/...` 只读本地缓存，无 TLS/HTTP 客户端）
 
 ## 1. 总览
 
@@ -36,7 +37,7 @@
 │                 a=p,U=1 终端侧缩放 / a=d 删除 / id 分配         │
 ├────────────────────────────────────────────────────────────────┤
 │ view (引擎核心，不 touch 终端，可 headless bench)               │
-│   FlowView(md) │ PagedView(pdf/image)                           │
+│   FlowView(md) │ PagedView(pdf/typst/image)                      │
 │   视口/滚动/缩放/锚定 · 行级 dirty diff · media 生命周期        │
 ├────────────────────────────────────────────────────────────────┤
 │ docmodel       Row = Text(Line{cells,fill}) | Image{media_id}   │
@@ -48,8 +49,11 @@
 │ → 文本块(SGR) │ 动图帧             │ 高亮矩形合成进 tile        │
 │ Mermaid(QuickJS+resvg) │                    │                           │
 │ 大字标题光栅   │                    │ LRU+相邻页预取            │
-│ 代码高亮(syntect+bat 语法) │ 公式(typst, M2+)                  │
-└───────────────┴────────────────────┴───────────────────────────┘
+│ 代码高亮(syntect+bat 语法) │ 公式(ratex)                       │
+├───────────────┴────────────────────┴───────────────────────────┤
+│ render-typst：typst 0.14.2 编译 → PagedDocument                 │
+│   整页光栅 LRU + 带裁剪 + BandMark · 文本层/搜索/源码映射/大纲  │
+└────────────────────────────────────────────────────────────────┘
 ```
 
 关键原则：**像素只传一次，之后一切靠文本网格**。图片用 Unicode placeholder 挂在文本网格里，滚动/重绘/resize 由终端自己完成，我们只 diff 文本行。
@@ -64,6 +68,7 @@ kitty-doc-preview/
 ├─ crates/docmodel/        # 统一文档模型 + 文本排版
 ├─ crates/render-md/       # markdown 混合渲染
 ├─ crates/render-pdf/      # PDF 后端（mupdf）
+├─ crates/render-typst/    # Typst 后端（typst 0.14.2：world / raster / text）
 ├─ crates/render-img/      # 图片后端
 └─ crates/docp/            # 前端：CLI/TUI/bench
 ```
@@ -83,6 +88,11 @@ kitty-doc-preview/
 | `src/bench.rs` (151) | docp | headless 计时 |
 
 约 3.0k 行里 ~2.5k 直接复用。
+
+Typst 支持是纯新增代码（无 tkmp 对应）：`crates/render-typst` 的
+`world`（自定义 `typst::World` + 编译会话）/ `raster`（整页与带光栅）/
+`text`（文本层、搜索、源码映射），加上 `crates/docp` 里的 `PagedBackend`
+抽象与 `typstview` 适配层，见 §5.3–§5.5。
 
 ## 3. 统一文档模型
 
@@ -108,7 +118,7 @@ struct Media {
 两种视图状态共享同一画笔：
 
 - **FlowView**（markdown）：无限滚动的块流。`relayout(width)` 只重排受影响块（块级哈希 diff）。
-- **PagedView**（PDF / 单图）：页序列 + 页分隔行 + 页码行。每页高度 = 视口宽下的 cell 行数，`scroll_y` 全文档连续，页码/行号双向换算。
+- **PagedView**（PDF / Typst / 单图）：页序列 + 页分隔行 + 页码行。每页高度 = 视口宽下的 cell 行数，`scroll_y` 全文档连续，页码/行号双向换算。文档本身藏在 `PagedBackend` trait 后面（`docp/src/pagedview.rs`，契约见 `docs/paged-backend.md`），同一个引擎驱动 PDF 与 Typst。
 
 ## 4. 终端后端（kgp）
 
@@ -181,6 +191,12 @@ trait PdfBackend {          // 抽象留给未来 pdfium 备胎，先只写 mupd
 }
 ```
 
+> 实际落地的是 `docp/src/pagedview.rs` 里的 `PagedBackend`（契约见
+> `docs/paged-backend.md`）：`open` / `meta` / `page_hash` / `render_band` /
+> `search` / `reload` / `status`，页尺寸统一用 pt，命中/标记统一转成
+> `render_pdf::{Hit, Mark, Meta}`。PDF（`render_pdf::Pdf`）和 Typst（`typstview`）
+> 各实现一份，paged 引擎用 `pagedview::run_backend::<B>` 泛型驱动，见 §5.5。
+
 **视口分块光栅化**（性能核心，M2 已实现）：
 - 页宽 = 视口 cell 宽 → 物理像素宽；缩放 = 像素宽/页宽 pt（fit-width 默认，`z/Z` 缩放倍率）
 - 只光栅化**可见矩形 ± 半屏预取**，输出 ≤280 行的 tile；缓存键 `(page, zoom, tile_idx, px_w)`
@@ -226,9 +242,9 @@ trait PdfBackend {          // 抽象留给未来 pdfium 备胎，先只写 mupd
 {"v":1,"type":"top","line":42,"block":7}
 
 // agent -> 预览
-{"v":1,"type":"goto","page":12}                     // PDF，1-based
+{"v":1,"type":"goto","page":12}                     // PDF/Typst，1-based
 {"v":1,"type":"goto","page":12,"pos":0.25}          // 再下移到页面 25% 处
-{"v":1,"type":"goto","line":42}                     // Markdown 源码行
+{"v":1,"type":"goto","line":42}                     // Markdown/Typst 源码行
 {"v":1,"type":"highlight","text":"foo"}             // 上色不跳转
 {"v":1,"type":"highlight","text":"foo","jump":true}
 {"v":1,"type":"highlight","marks":[
@@ -246,14 +262,16 @@ trait PdfBackend {          // 抽象留给未来 pdfium 备胎，先只写 mupd
 - **高亮是 tint，不是实心块**：agent 自选颜色，`alpha` 默认 0.22、上限 0.45
   （`ipc::DEFAULT_ALPHA/MAX_ALPHA`）。Markdown 把颜色混进 cell 背景
   （`bg.mix(color, alpha)`，见 `search::painted_line` 的 `marks` 参数）；
-  PDF 在 `render-pdf::blend_marks` 里按 alpha 混进 tile 像素。这样文字原本的
+  PDF 在 `render-pdf::blend_marks` 里按 alpha 混进 tile 像素，Typst 在
+  `render-typst::raster::BandMark` 里做同样的事。这样文字原本的
   前景色不被覆盖，页面也不会被糊成一块。搜索高亮始终叠在 tint 之上。
 - **`highlight` 是整体替换**：一次调用给全量 `marks`，视图侧不维护增量协议；
   每个 mark 独立搜索（PDF 每次一个 `Req::Search`，seq 判定过期回复）。
 - **`jump`**：Markdown 同步完成；PDF 等第一个 mark 的搜索结果回来后再跳，
   用 `jump_after = seq` 记录。
 - `highlight` 立即回 ack（异步光栅化），命中数用 `state` 查询；`goto` ack
-  带落点页码，`state` 带 page/pos 或 line/row 以及每个 mark 的命中数。
+  带落点页码，`state` 带 page/pos 或 line/row 以及每个 mark 的命中数，
+  `state.kind` 是 backend 名（`pdf` / `typst`）。
 - **多客户端**：每个连接一个读线程，写端注册表加锁；`ready`/`top` 只发给
   Editor 角色，ack/state 只回请求方。socket 权限 0600。
 - `docp ctl --socket PATH <cmd>` 是内置客户端：写一行，等待 ack/state/error，
@@ -280,6 +298,99 @@ trait PdfBackend {          // 抽象留给未来 pdfium 备胎，先只写 mupd
 - CLI：`--page N`/`--line N`/`--highlight TEXT` 是打开时的等价快捷方式；
   `--page + --control` 让 PDF 一开就在目标页并可直接接控制命令。
 
+### 5.5 render-typst（Typst 0.14.2）
+
+`.typ` 文件在进程内编译，不调用 `typst` CLI。`crates/render-typst` 分三个模块
+（`lib.rs` 里声明）：`world`（world + 编译会话）、`raster`（整页/带光栅）、
+`text`（文本层、搜索、源码映射）；`docp/src/typstview.rs` 把它们接进
+`PagedView`（`PagedBackend` 适配器，`pagedview::run_backend::<TypstBackend>`）。
+
+**world.rs —— 自定义 `typst::World` 与编译会话**
+- 最小 `World`（7 个方法），**不用** tinymist-world：主源文件常驻内存
+  （`Source::replace` 增量重解析，`set_main_text` / `set_overlay` 可注入未保存
+  缓冲），其它源文件/二进制文件按 root 相对路径读盘并缓存，`refresh()` 清缓存
+  重读主文件（之前先读盘，失败则保留旧状态）。`[typst] root` 未配时 root = 主
+  源文件所在目录；越出 root 的路径被拒。
+- 字体：`typst_kit::fonts::FontSearcher`，内嵌 17 个字体（Libertinus Serif、
+  New Computer Modern / Math、DejaVu Sans Mono）总是加载，系统字体默认开
+  （`WorldOptions::include_system_fonts`），`[typst] font_paths` 追加目录/文件。
+  `Fonts`/`FontSlot` 与标准 `Library` 进程级缓存，重编译不重扫；配了
+  `font_paths` 时改为 per-world 扫描（单个文件降级为其父目录，不存在的路径
+  忽略，不展开 `~`），不走进程缓存。
+  `docs/typst-spike.md` 实测：仅内嵌 1–5 ms，含 ~968 个系统字体 86–120 ms
+  （release，一次）。
+- 包：`typst-kit` 的 `packages` feature 关闭（不拉 TLS/HTTP），
+  `[typst] package_paths` 按 `<root>/<namespace>/<name>/<version>` 本地解析，
+  找不到返回 `PackageError::NotFound`。
+- `dependencies()` 记录本次编译读到的真实文件，供 watcher 订阅。
+- `TypstEngine`：world + 上一份成功的 `PagedDocument` + 每页 hash + 警告 +
+  诊断摘要。`open()` 首次编译失败就直接报错；`reload()` 失败时保留上一份文档
+  与 hash，`diagnostics()` 给出这次的一行摘要（完整诊断在
+  `CompileFailure::diagnostics`）；`page_hash(page)` 供 tile 缓存用；
+  `set_overlay`/`clear_overlays` 改内存源并重编译；`today()` 返回 `None`，
+  编译结果可复现。
+
+**raster.rs —— 整页光栅 + 带裁剪**
+- `typst_render::render(page, pixel_per_pt)` 输出 premultiplied RGBA8 `Pixmap`；
+  本模块统一拍平成不透明 straight-alpha RGBA（白底：默认页面填充原样，
+  `#set page(fill: none)` 的透明页压到白）。
+- `typst-render` 0.14.2 没有 band/clip 入口。`render_band` 走“整页光栅 + 裁剪”，
+  而不是构造合成 band `Page`：后者快 1.8–3.8 倍，但字形子像素位置不同，与整页
+  裁剪可差 1 个通道值；本实现保证 band 像素与整页裁剪**完全一致**。
+- `Raster` 是 `(page hash, scale)` → 整页位图的 LRU（默认 8 页 / 64M 像素）：
+  同一页的连续 band 只渲染一次，之后只做像素拷贝（`raster_bench` 实测，150 DPI：
+  缓存命中 ~0.1 ms/band，冷启动 ~1.8 ms/页，整页稳态 ~0.4–1 ms/页）。
+- 尺寸上限：整页单边 ≤ 32768 px / ≤ 64M 像素，band 单边 ≤ 16384 px / ≤ 64M 像素。
+- `BandMark`（页坐标 pt，左上原点）在裁剪后混入 band 像素：搜索命中（当前/普通
+  两种黄）或 agent 自定义 `(rgb, alpha)` tint，不是实心覆盖。
+
+**text.rs —— 文本层 / 搜索 / 源码映射**
+- `extract_page_text` / `extract_text` / `document_text`：递归走 `Frame` 的
+  `FrameItem`（含 `Group` transform），产出带页坐标的 `TextRun`（附 `Span`、
+  解析出的 `SourceRange`、所在链接目标）。坐标统一为页点（1/72 in）、左上原点
+  y 向下，与 `render_pdf::Hit` 同语义。
+- `search(doc, world, needle, case_sensitive)`：按行拼 run，一行内可跨 run
+  命中；大小写不敏感时用带映射的小写化保留原字节区间（smartcase 由调用方决定）。
+- `jump_from_cursor`（源码行/字节 → 页 + 点）与 `jump_from_click`
+  （页点 → `Source{file, offset}` 或 `Url`）直接委托 `typst-ide`，与 Typst 自己
+  的 span 处理一致；整行无文本时（空行、纯 `#let`）向后扫到第一个有映射的文本。
+- `outline`（从 `introspector` 查 `HeadingElem`，带页号 + 源码行）与
+  `page_links`（`FrameItem::Link` 的 URL 矩形）。
+
+**与 docp 的接线**
+- `typstview.rs`：`PagedBackend` 适配器（`KIND = "typst"`），把 Typst 结果转成
+  `render_pdf::{Meta, Hit, Mark}`；打开时建 `TypstEngine` + `Raster`，
+  `render_band` 调 `Raster::render_band`，`search` 调 `text::search`，
+  `reload` 调 `TypstEngine::reload`，`page_hash` 用 `TypstEngine::page_hash`，
+  `status()` 返回编译诊断摘要（`TypstEngine::diagnostics()`）。
+- paged 引擎复用：fit-width、tile 缓存、平滑滚动、缩放、搜索高亮、
+  `--page`/`--highlight`/`--control`。`--line N` 在打开时经 `jump_from_cursor`
+  换成页位置；`--ipc` 复用同一映射做源码行 ↔ 页位置的同步（按行，不精确到字符）。
+- watcher / 重载：主文件与 `dependencies()` 里的文件变化 → 15 ms 防抖 →
+  render 线程 `reload`（`refresh` + `compile`）→ 保持页码 + 页内滚动比例 →
+  `page_hashes` 更新后只重渲染哈希变了的页（见“缓存”）。
+- **页哈希缓存失效**：`PagedBackend::page_hash` 返回 `Some` 时 `TileKey` 把
+  `gen` 钉为 0、改以 `page_hash` 做版本（`pagedview::tile_version`），所以重载后
+  没变页的 tile 继续命中，变了的页自动缺失重渲染；返回 `None`（PDF）则整份
+  文档按 `gen` 全部失效。Typst 的页 hash 用 `xxh3` 算 `Page::hash()`（含 glyph
+  span），在同一进程内跨重编译稳定，不是跨进程内容哈希。
+- 编译与光栅都在 paged 的 `typst-render` 线程（backend 只活在该线程）；字体扫描
+  在建 backend 时做一次，之后共享。
+- `--cat`：`text::document_text` 输出纯文本（按页拼接，无 SGR、不进 alt screen）。
+
+**当前限制（明确不做的）**
+- 无 `@preview/...` 网络下载；包只能本地 vendored。
+- Typst 版本钉死 `=0.14.2`；新语法用不了。
+- 页面是整页光栅 + 裁剪，不是矢量分带（MuPDF 是带级裁剪）；透明页压白，主题色
+  只作用于 chrome，不作用于页面。
+- 交互只限 paged 引擎已有的：滚动 / 翻页 / 缩放 / 平移 / 搜索 / agent 高亮 /
+  live reload / 控制 socket。`render-typst::text` 已有 click→源码、链接矩形、
+  大纲 API，但 paged 视图还没接：无大纲面板、无点击跳链、无页面文字选择/复制
+  （与 PDF 相同）。
+- 内嵌字体只有拉丁/数学/等宽；CJK 需系统字体或 `font_paths`。
+- 编译错误只显示一行摘要（完整诊断在 `CompileFailure::diagnostics`，摘要经
+  `TypstEngine::diagnostics()` 可取，暂无错误面板）。
+
 ## 6. 并发模型
 
 ```
@@ -292,6 +403,9 @@ trait PdfBackend {          // 抽象留给未来 pdfium 备胎，先只写 mupd
 
 - 所有终端写只在主线程（画笔独占 stdout）
 - 编辑器同步的 socket 读线程只解析消息并通过 channel 唤醒主循环
+- paged 视图（PDF / Typst）另起一个 `{KIND}-render` 线程持有 backend（MuPDF
+  `Document` 与 Typst engine 都不是 `Sync`，也把编译/光栅从 UI 线程择出），
+  请求/回复走 channel；tile 的 PNG 编码也在那个线程里做
 - Engine 不持有终端句柄 → `docp bench` 与未来 `docp serve`（daemon，M4+）复用同一引擎
 
 ## 7. 缓存
@@ -301,11 +415,15 @@ trait PdfBackend {          // 抽象留给未来 pdfium 备胎，先只写 mupd
 | md 媒体 | xxhash(内容+主题+尺寸) | ~64 项 | LRU，删除终端侧数据 |
 | PDF tile | (gen, page, tile, px_w, cell_h, x) | 32 tile / 48M px | LRU（可见 tile 不淘汰）；placement 离开视口即删，图像数据保留 |
 | PDF 文本层 | page | 全书（纯文本很小） | 不淘汰 |
+| Typst tile | (page_hash, page, tile, px_w, cell_h, x) | 32 tile / 48M px | 同 PDF；`page_hash` 取代 `gen`，未变页重载后保留 |
+| Typst 整页光栅 | (page hash, scale) | 8 页 / 64M px | LRU（`render-typst::raster::Raster`）；band 从缓存整页裁剪 |
 | 终端侧图片 | image id | kitty 配额内 | 主动 a=d |
 
 磁盘缓存（mdv 式重开加速）M3 再议，不进首版。
 
-## 8. 交互（tkmp 键位 + PDF 扩展）
+## 8. 交互（tkmp 键位 + PDF / Typst 扩展）
+
+Typst 页面使用与 PDF 完全相同的 paged 键位（下表 pdf: 开头的项）。
 
 ```
 j/k ↑↓ 滚动          space/b 翻页/半页       d/u 半页
@@ -323,19 +441,21 @@ q   退出               esc 取消提示/选择/搜索高亮
 
 - **markdown**：notify(debounce 15ms) → 重解析 → 块哈希 diff → 仅变化的媒体重光栅；滚动锚定（上方行数不变则不动），`G` 开启 tail 跟随
 - **PDF**：inode/mtime 变化（latex 重编译）→ 后台重开文档 → 保持 `页码+页高比例`（页数变化则夹紧，缩放和水平位置不变）→ 无感刷新；实现见 `pagedview.rs`，`gen` 世代号丢弃旧文档的在途 tile
+- **Typst**：主 `.typ` 及其 `TypstWorld::dependencies()` 里的文件变化（同一 watcher，15ms 防抖）→ render 线程 `TypstEngine::reload`（`refresh` + 重新 `compile`）→ 保持页码 + 页高比例；`page_hash` 未变的页保留旧 tile，变了的页重渲染。编译失败时保留上一份文档，状态栏显示第一条诊断（失败不抛错、不清屏）
 - **图片**：同 md 锚定策略
 
 ## 10. 降级链与 CLI
 
 ```
 kitty graphics(U=1) → （无图形 → 纯文本模式）
-md: SGR 富文本   pdf: 文本层分页器   img: 半块字符(M2)
-非 TTY stdout → plain cat 模式（md 纯文本 / pdf 文本 / img 跳过）
+md: SGR 富文本   pdf/typst: 文本层分页器   img: 半块字符(M2)
+非 TTY stdout → plain cat 模式（md 纯文本 / typst 提取的纯文本 / img 跳过）
 ```
 
 ```
 docp <file>                 # TUI
-docp <file> --page 5        # PDF 起始页
+docp <file> --page 5        # PDF / Typst 起始页
+docp <file> --line 42       # md / typst 源码行（typst 映到页位置）
 docp <file> --cat           # 不占屏，直接输出（可接 less）
 docp <file> --no-graphics   # 强制纯文本
 docp bench <file>           # headless 计时
@@ -348,6 +468,8 @@ docp bench <file>           # headless 计时
 **resize**：`a=p,U=1` 全部立即重采样 → 80ms 防抖后重光栅重传替换。
 **md 保存**：notify → 15ms 防抖 → diff 布局 → rayon 光栅变化块 → 传输 → 锚定滚动（目标 <30ms）。
 **PDF 翻页**：预取命中则 <8ms（placeholder 重排）；未命中 → tile job（10–20ms）。
+**Typst 打开**：建 world（字体扫描 1–5ms 仅内嵌 / 85–120ms 含系统字体，release）→ 首次 `compile`（1 页 ~4ms，17 页 ~14ms，80 页 ~59ms，见 `docs/typst-spike.md`）→ 首次整页光栅含 glyph 位图加载（17 页 ~90ms，80 页 ~460ms）→ 首帧；之后整页稳态 ~0.4–1 ms/页，band 命中缓存 ~0.1 ms。
+**Typst 保存**：notify → 15ms 防抖 → `refresh` + `compile`（小改动 ~0.1–5ms）→ `page_hash` 比对 → 仅变页重光栅（整页缓存按新 hash 重建）→ 保持页码+页高比例。
 
 ## 12. 风险与未决
 
@@ -361,6 +483,13 @@ docp bench <file>           # headless 计时
 | 大页深缩放 tile 数量爆炸 | 固定 64 行 tile + 像素预算淘汰；只光栅化可见矩形 |
 | CJK 在 SGR 文本路径的宽度歧义（emoji/组合字） | unicode-width + 实测校正表；文本路径可复制优先于完美对齐 |
 | mupdf-sys 构建慢（首次 ~2min） | 接受；CI 缓存 |
+| Typst 依赖图大（~320 crates）+ 内嵌字体，构建变慢、二进制变大；release 增量 LTO 链接 ~28s | 只在 `docp`/`render-typst` 链路上付一次；文档明确告知（README Install）；dev 构建快速 |
+| Typst 编译/首渲在 debug 下慢 ~40x（大文档首编译 2.3s、首渲 5.5s） | 文档要求 `--release`；release 数字见 `docs/typst-spike.md`，不承诺固定 30ms |
+| `typst-render` 无 band API，只能整页光栅后裁剪；大页高缩放下内存/耗时高于 PDF 带级裁剪 | `Raster` 按 `(page hash, scale)` LRU 8 页/64M px，尺寸硬上限；同一页连续 band 不重渲 |
+| Typst 页 hash 依赖进程内 span/FileId，不是跳进程内容哈希 | 只用作进程内 tile 缓存键（跨重载/同进程重编译稳定）；跨进程缓存留待以后用像素 hash |
+| `@preview/...` 包 import 无法解析（无网络） | 文档 + `FileError` 诊断（`PackageError::NotFound`）；`package_paths` 支持本地 vendored 包 |
+| Typst 编译错误/警告只进状态栏一行 | 保留上一份可渲染文档；完整诊断由 `render-typst` 的 `CompileFailure::diagnostics`/`warnings()` 提供，错误面板留待以后 |
+| 内嵌字体无 CJK | 默认扫系统字体（~100ms release）；`[typst] font_paths` 补充；缺字体时退回内嵌字体并可能有缺字警告 |
 
 ## 13. 里程碑
 
@@ -370,4 +499,5 @@ docp bench <file>           # headless 计时
   像素级平滑滚动；watch 重开；`--page`（图片动图顺延到 M3）
 - **M3a**（已完成）：Neovim 插件 `nvim/` + `--ipc` 双向滚动同步（Rex 分屏）
 - **M3**：PDF 文本层：搜索/高亮/链接/大纲/OSC52 选择
+- **Typst 支持**（分支 `typst-support`）：`render-typst`（`world`/`raster`/`text`）+ `PagedBackend` 抽象 + `typstview` 接入；`.typ` 分页预览、live reload、搜索/高亮、控制 socket；限制见 §5.5（无 `@preview` 网络包、整页光栅+裁剪、无大纲/跳链/选中文面板）
 - **M4**：纯文本降级打磨、bench、发布（cargo-brew / install.sh）
