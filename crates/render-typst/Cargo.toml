@@ -1,0 +1,15 @@
+[package]
+name = "render-typst"
+description = "Typst 0.14.2 compilation, rasterisation, and source mapping"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow = { workspace = true }
+image = { workspace = true }
+typst = { workspace = true }
+typst-ide = { workspace = true }
+typst-kit = { workspace = true }
+typst-render = { workspace = true }
+xxhash-rust = { workspace = true }
