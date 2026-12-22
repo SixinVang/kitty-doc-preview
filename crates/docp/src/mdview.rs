@@ -176,7 +176,10 @@ pub struct App {
     cell: PixelCell,
     cols: u16,
     rows: u16,
+    /// 0 means auto: fill the panel width. A non-zero value caps the column.
     max_width: usize,
+    /// Manual content width in cells (`+`/`-`); `None` follows the panel.
+    width_override: Option<usize>,
 
     top: usize,
     follow: bool,
@@ -312,7 +315,12 @@ pub fn run(path: &Path, mut caps: Caps, theme: Theme, opts: Options<'_>) -> anyh
         cell: PixelCell { w: cw, h: ch },
         cols: caps.cols,
         rows: caps.rows,
-        max_width: max_width.clamp(20, 400),
+        max_width: if max_width == 0 {
+            0
+        } else {
+            max_width.clamp(20, 400)
+        },
+        width_override: None,
         top: 0,
         follow: false,
         layout: Vec::new(),
@@ -527,7 +535,7 @@ impl App {
             self.changed.retain(|_, t| now.duration_since(*t) < MARK);
             repaint |= self.changed.len() != before;
 
-            if relayout {
+            if relayout || self.blocks_stale {
                 self.relayout_keep_anchor(screen);
                 repaint = true;
             }
@@ -541,10 +549,53 @@ impl App {
         self.changed.values().min().map(|t| *t + MARK)
     }
 
+    /// Available text width in cells for the current panel size.
+    fn panel_width(&self) -> usize {
+        (self.cols as usize).saturating_sub(GUTTER + 2).max(10)
+    }
+
+    /// Width that follows the panel (optionally capped by config `max_width`).
+    fn auto_width(&self) -> usize {
+        let avail = self.panel_width();
+        if self.max_width == 0 {
+            avail
+        } else {
+            avail.min(self.max_width).max(10)
+        }
+    }
+
     fn content_width(&self) -> usize {
-        (self.cols as usize)
-            .saturating_sub(GUTTER + 2)
-            .clamp(10, self.max_width)
+        match self.width_override {
+            Some(w) => w.min(self.panel_width()).max(10),
+            None => self.auto_width(),
+        }
+    }
+
+    /// `+`/`-` adjust the text column manually; `0` returns to panel width.
+    fn adjust_width(&mut self, delta: isize, repaint: &mut bool) {
+        let avail = self.panel_width();
+        let base = self.width_override.unwrap_or_else(|| self.content_width());
+        let lo = 20.min(avail) as isize;
+        let next = (base as isize + delta * 4).clamp(lo, avail as isize) as usize;
+        if self.width_override == Some(next) {
+            return;
+        }
+        self.width_override = Some(next);
+        self.blocks_stale = true;
+        self.selection = None;
+        self.flash(format!("width {next} cols (0 = auto, panel {avail})"));
+        *repaint = true;
+    }
+
+    fn reset_width(&mut self, repaint: &mut bool) {
+        if self.width_override.is_none() {
+            return;
+        }
+        self.width_override = None;
+        self.blocks_stale = true;
+        self.selection = None;
+        self.flash(format!("width auto ({} cols)", self.auto_width()));
+        *repaint = true;
     }
 
     fn view_height(&self) -> usize {
@@ -657,6 +708,9 @@ impl App {
                 self.selection = None;
                 *repaint = true;
             }
+            KeyCode::Char('+') | KeyCode::Char('=') => self.adjust_width(1, repaint),
+            KeyCode::Char('-') | KeyCode::Char('_') => self.adjust_width(-1, repaint),
+            KeyCode::Char('0') => self.reset_width(repaint),
             KeyCode::Char('q') => return true,
             // Esc backs out one level: prompt (handled above), selection,
             // search highlight, then quit.
@@ -2682,7 +2736,8 @@ mod tests {
             cell: PixelCell { w: 8, h: 16 },
             cols: 80,
             rows: 24,
-            max_width: 110,
+            max_width: 0,
+            width_override: None,
             top: 0,
             follow: false,
             layout: Vec::new(),

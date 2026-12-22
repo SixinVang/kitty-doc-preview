@@ -57,7 +57,12 @@ fn markdown(file: &Path, caps: &Caps, theme: &Theme, max_width: usize) -> Result
     } else {
         DEFAULT_COLS
     };
-    let width = avail.clamp(20, max_width.max(20));
+    // `max_width` 0 means auto: use the full available width.
+    let width = if max_width == 0 {
+        avail.max(20)
+    } else {
+        avail.clamp(20, max_width.max(20))
+    };
     let out = if links::is_rst(file) {
         flow_text(&src, true, theme, width)
     } else {

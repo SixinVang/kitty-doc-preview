@@ -17,7 +17,7 @@
 //! mono_file = ""
 //!
 //! [layout]
-//! max_width = 110            # clamp of the text column width in cells
+//! max_width = 0              # cap the text column in cells (0 = fill panel)
 //!
 //! [typst]
 //! font_paths = []            # extra font directories or files for Typst
@@ -59,12 +59,13 @@ pub struct FontsSection {
 #[derive(Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct LayoutSection {
+    /// 0 means auto (fill the panel); a positive value caps the column.
     pub max_width: usize,
 }
 
 impl Default for LayoutSection {
     fn default() -> Self {
-        Self { max_width: 110 }
+        Self { max_width: 0 }
     }
 }
 
@@ -203,7 +204,7 @@ max_width = 90
     #[test]
     fn empty_config_uses_defaults() {
         let c: Config = toml::from_str("").unwrap();
-        assert_eq!(c.layout.max_width, 110);
+        assert_eq!(c.layout.max_width, 0);
         assert!(c.theme.name.is_none());
         assert!(c.typst.font_paths.is_empty());
         assert!(c.typst.package_paths.is_empty());
@@ -231,7 +232,7 @@ root = "/tmp/docs"
         );
         assert_eq!(c.typst.root, Some(PathBuf::from("/tmp/docs")));
         // Other sections keep their defaults.
-        assert_eq!(c.layout.max_width, 110);
+        assert_eq!(c.layout.max_width, 0);
     }
 
     #[test]

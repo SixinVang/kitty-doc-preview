@@ -55,7 +55,7 @@ struct Cli {
     /// Font file backing `--font-emoji`.
     #[arg(long, env = "DOCP_FONT_EMOJI_FILE")]
     font_emoji_file: Option<String>,
-    /// Text column width clamp, in cells
+    /// Text column width cap, in cells (0 or omitted = fill panel)
     #[arg(long, value_name = "CELLS")]
     max_width: Option<usize>,
     /// Print detected capabilities and the effective config, then exit

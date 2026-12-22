@@ -38,9 +38,10 @@ mono_file = ""
 emoji_file = ""
 
 [layout]
-# Clamp for the text column, in terminal cells. Wide terminals get margins
-# instead of 200-character lines.
-max_width = 110
+# Optional cap for the text column, in terminal cells. 0 (the default) makes
+# the column follow the panel width automatically. In an interactive Markdown
+# preview, +/- adjust the width manually and 0 returns to auto.
+max_width = 0
 
 [typst]
 # Search paths for the Typst preview (.typ files). Every key is optional and

@@ -128,7 +128,7 @@ mono_file = ""
 emoji_file = ""
 
 [layout]
-max_width = 110              # text column clamp, in cells
+max_width = 0                # text column cap in cells (0 = fill panel)
 
 [typst]
 font_paths = []              # extra font dirs/files Typst may use
@@ -137,7 +137,8 @@ package_paths = []           # local Typst package caches (no network download)
 ```
 
 Keys: `j/k` scroll · `space/b` page · `d/u` half page · `g/G` top/bottom
-(`G` also follows the file) · `]`/`[` next/previous heading · `o` follow the
+(`G` also follows the file) · `]`/`[` next/previous heading · `+`/`-` adjust
+content width · `0` reset width to auto (fill panel) · `o` follow the
 link under the pointer · `Backspace` back to the previously opened document ·
 `/pattern` search forward · `?pattern` search backward · `n`/`N` next/previous
 match · `Esc` clear the search highlight · `r` redraw · `q` quit · mouse
