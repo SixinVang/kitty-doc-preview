@@ -1,7 +1,9 @@
 //! Non-interactive output: markdown as styled text (images noted inline),
-//! images as kitty graphics with fixed width, PDFs and Typst not yet.
+//! images as kitty graphics with fixed width, Typst as plain text, PDFs not
+//! yet.
 
 use crate::caps::{Caps, Kind};
+use crate::config::TypstSection;
 use crate::links;
 use anyhow::Result;
 use docmodel::Theme;
@@ -11,22 +13,40 @@ use std::path::Path;
 
 const DEFAULT_COLS: usize = 80;
 
-pub fn run(file: &Path, kind: Kind, caps: &Caps, theme: &Theme, max_width: usize) -> Result<()> {
+pub fn run(
+    file: &Path,
+    kind: Kind,
+    caps: &Caps,
+    theme: &Theme,
+    max_width: usize,
+    typst: &TypstSection,
+) -> Result<()> {
     match kind {
         Kind::Markdown => markdown(file, caps, theme, max_width),
         Kind::Image => image(file, caps),
         Kind::Pdf => anyhow::bail!("pdf text output needs the text layer (M3)"),
-        Kind::Typst => typst(file),
+        Kind::Typst => typst_text(file, typst),
     }
 }
 
-/// Typst has no text extraction path yet; fail loudly instead of printing
-/// the source as if it were the rendered document.
-fn typst(file: &Path) -> Result<()> {
-    anyhow::bail!(
-        "typst text output not yet wired; cannot print {}",
-        file.display()
-    )
+/// Compile a Typst document and print its extracted plain text. A compile or
+/// read error fails the command (stderr, non-zero exit); warnings go to stderr
+/// so stdout stays valid text.
+fn typst_text(file: &Path, cfg: &TypstSection) -> Result<()> {
+    crate::typstview::warn_ignored_root(cfg, file);
+    let world_opts = crate::typstview::world_options(cfg);
+    let engine = render_typst::world::TypstEngine::open(file, &world_opts)?;
+    if let Some(status) = engine.diagnostics() {
+        eprintln!("docp: {status}");
+    }
+    let text = render_typst::text::document_text(engine.doc(), Some(engine.world()));
+    let mut o = std::io::stdout().lock();
+    o.write_all(text.as_bytes())?;
+    if !text.is_empty() && !text.ends_with('\n') {
+        o.write_all(b"\n")?;
+    }
+    o.flush()?;
+    Ok(())
 }
 
 fn markdown(file: &Path, caps: &Caps, theme: &Theme, max_width: usize) -> Result<()> {

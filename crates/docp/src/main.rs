@@ -279,7 +279,14 @@ fn main() -> Result<()> {
         if cli.ipc.is_some() || cli.control.is_some() || cli.highlight.is_some() {
             bail!("--ipc, --control and --highlight need an interactive preview; drop --cat");
         }
-        return cat::run(&file, kind, &caps, &theme, config.layout.max_width);
+        return cat::run(
+            &file,
+            kind,
+            &caps,
+            &theme,
+            config.layout.max_width,
+            &config.typst,
+        );
     }
     if !caps.graphics {
         bail!("terminal does not support the kitty graphics protocol");
@@ -305,6 +312,7 @@ fn main() -> Result<()> {
             theme,
             pagedview::Options {
                 page: cli.page,
+                pos: None,
                 highlight: cli.highlight.as_deref(),
                 ipc: cli.ipc.as_deref(),
                 control: cli.control.as_deref(),
@@ -320,6 +328,7 @@ fn main() -> Result<()> {
                 highlight: cli.highlight.clone(),
                 ipc: cli.ipc.clone(),
                 control: cli.control.clone(),
+                typst: config.typst,
             },
         ),
     }

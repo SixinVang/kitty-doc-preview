@@ -24,6 +24,7 @@ use notify::Watcher;
 use render_pdf::{Hit, Mark, Meta, Pdf};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const DEBOUNCE: Duration = Duration::from_millis(15);
@@ -56,6 +57,18 @@ const RIGHT: usize = 1;
 const CACHE_TILES: usize = 32;
 const CACHE_PIXELS: u64 = 48_000_000;
 const ZOOMS: [f32; 7] = [1.0, 1.25, 1.5, 2.0, 2.5, 3.0, 4.0];
+
+/// One source line mapped onto the rendered document (see
+/// [`PagedBackend::line_map`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LineAnchor {
+    /// 1-based source line.
+    pub line: usize,
+    /// 0-based page index.
+    pub page: usize,
+    /// Vertical position within the page, in points from the top edge.
+    pub y: f32,
+}
 
 /// Backend contract for the paged viewing engine.
 ///
@@ -110,6 +123,23 @@ pub trait PagedBackend {
     /// `None` when there is nothing to report; the PDF backend has none.
     fn status(&self) -> Option<String> {
         None
+    }
+
+    /// Real files the backend reads for the current document besides the main
+    /// file (Typst includes and images). The engine keeps its file watcher
+    /// aligned with this list after every open and reload, so new or removed
+    /// dependencies are followed. Empty (the default) watches only the main
+    /// file.
+    fn watch_paths(&self) -> Vec<PathBuf> {
+        Vec::new()
+    }
+
+    /// Source-line anchors for line-addressed backends (Typst): 1-based source
+    /// line to `(page, y)`, sorted by line and unique per line. Empty (the
+    /// default) leaves the backend page-addressed, where `goto --line` is an
+    /// error and editor scroll sync is ignored.
+    fn line_map(&self) -> Vec<LineAnchor> {
+        Vec::new()
     }
 }
 
@@ -339,28 +369,45 @@ struct OpenedDoc {
     /// Per-page content hash supplied by the backend, page-ordered.
     page_hashes: Vec<Option<u64>>,
     status: Option<String>,
+    /// Files the backend wants watched for live reload (empty: main file only).
+    watch: Vec<PathBuf>,
+    /// Source-line anchors for `goto --line` and editor scroll sync.
+    line_map: Vec<LineAnchor>,
 }
 
-/// Snapshot metadata, page hashes and diagnostics from an open backend.
+/// Snapshot metadata, page hashes, diagnostics and watcher inputs from an open
+/// backend.
 fn describe<B: PagedBackend>(backend: &B, meta: Meta) -> OpenedDoc {
     let page_hashes = (0..meta.pages).map(|i| backend.page_hash(i)).collect();
     OpenedDoc {
         meta,
         page_hashes,
         status: backend.status(),
+        watch: backend.watch_paths(),
+        line_map: backend.line_map(),
     }
 }
 
 /// The render thread owns the document and answers open, render and search
 /// requests. It is generic over the backend so the same engine can drive the
-/// PDF library and, later, Typst.
-fn worker<B: PagedBackend>(rx: Receiver<Req>, tx: Sender<Rep>) {
+/// PDF library and Typst. The first document is opened through `open` when
+/// given (Typst passes its configuration this way); reloads always go through
+/// [`PagedBackend::reload`].
+fn worker<B, F>(rx: Receiver<Req>, tx: Sender<Rep>, mut open: Option<F>)
+where
+    B: PagedBackend,
+    F: FnOnce(&Path) -> Result<B> + Send,
+{
     let mut backend: Option<B> = None;
     while let Ok(req) = rx.recv() {
         match req {
             Req::Open { path, gen } => {
                 let result = if gen == 0 || backend.is_none() {
-                    B::open(&path)
+                    let opened = match open.take() {
+                        Some(open) => open(&path),
+                        None => B::open(&path),
+                    };
+                    opened
                         .map(|b| {
                             let doc = describe(&b, b.meta().clone());
                             backend = Some(b);
@@ -422,9 +469,12 @@ fn worker<B: PagedBackend>(rx: Receiver<Req>, tx: Sender<Rep>) {
 pub struct Options<'a> {
     /// 1-based page to open on.
     pub page: Option<usize>,
+    /// Fraction of the page height to put at the top of the viewport when
+    /// opening on `page` (0.0–1.0); ignored without a page.
+    pub pos: Option<f32>,
     /// Phrase to tint on open.
     pub highlight: Option<&'a str>,
-    /// Editor scroll-sync socket (accepted for symmetry; PDF has no sync).
+    /// Editor scroll-sync socket (line-addressed backends only).
     pub ipc: Option<&'a Path>,
     /// Agent control socket (`docp ctl`).
     pub control: Option<&'a Path>,
@@ -437,12 +487,45 @@ pub fn run(path: &Path, caps: Caps, theme: Theme, opts: Options<'_>) -> Result<(
 
 /// Run the paged view with any [`PagedBackend`]. Typst support (N6) calls this
 /// with its own backend type; `run` is the PDF instantiation.
-pub fn run_backend<B: PagedBackend>(
+pub fn run_backend<B: PagedBackend + 'static>(
+    path: &Path,
+    caps: Caps,
+    theme: Theme,
+    opts: Options<'_>,
+) -> Result<()> {
+    run_with::<B, fn(&Path) -> Result<B>>(path, caps, theme, opts, None)
+}
+
+/// Run the paged view with any [`PagedBackend`], opening the first document
+/// through `open` instead of [`PagedBackend::open`]. Typst uses this to hand
+/// its configuration (font and package paths) to the render thread, which owns
+/// the backend; `open` is called once on that thread and every reload goes
+/// through [`PagedBackend::reload`].
+pub fn run_backend_with<B, F>(
+    path: &Path,
+    caps: Caps,
+    theme: Theme,
+    opts: Options<'_>,
+    open: F,
+) -> Result<()>
+where
+    B: PagedBackend,
+    F: FnOnce(&Path) -> Result<B> + Send + 'static,
+{
+    run_with::<B, F>(path, caps, theme, opts, Some(open))
+}
+
+fn run_with<B, F>(
     path: &Path,
     mut caps: Caps,
     theme: Theme,
     opts: Options<'_>,
-) -> Result<()> {
+    open: Option<F>,
+) -> Result<()>
+where
+    B: PagedBackend,
+    F: FnOnce(&Path) -> Result<B> + Send + 'static,
+{
     crate::caps::settle(&mut caps);
     let path = std::fs::canonicalize(path).context("canonicalize")?;
     let name = path
@@ -455,7 +538,7 @@ pub fn run_backend<B: PagedBackend>(
     let (rep_tx, rep_rx) = unbounded();
     std::thread::Builder::new()
         .name(format!("{}-render", B::KIND))
-        .spawn(move || worker::<B>(req_rx, rep_tx))
+        .spawn(move || worker::<B, F>(req_rx, rep_tx, open))
         .with_context(|| format!("spawn {} render thread", B::KIND))?;
     req_tx.send(Req::Open {
         path: path.clone(),
@@ -470,6 +553,8 @@ pub fn run_backend<B: PagedBackend>(
         meta,
         page_hashes,
         status,
+        watch,
+        line_map,
     } = opened;
     if meta.pages == 0 {
         bail!("{} has no pages", B::KIND);
@@ -488,6 +573,27 @@ pub fn run_backend<B: PagedBackend>(
 
     let (cw, ch) = (caps.cell.0.max(1) as u32, caps.cell.1.max(1) as u32);
     let mut screen = Screen::new(caps.clone(), theme.clone());
+
+    // Live reload: a file event for the main file or any dependency the backend
+    // reported triggers a debounced reload. The match set is shared with the
+    // watcher callback and replaced by `sync_watch` after every open/reload, so
+    // new or removed includes are followed without restarting the watcher.
+    let (fs_tx, fs_rx) = unbounded::<()>();
+    let watch_files: Arc<Mutex<HashSet<PathBuf>>> = Arc::new(Mutex::new(HashSet::new()));
+    let filter = watch_files.clone();
+    let watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+        let Ok(ev) = res else { return };
+        let hit = {
+            let Ok(files) = filter.lock() else { return };
+            ev.paths
+                .iter()
+                .any(|p| files.iter().any(|watched| watches_path(watched, p)))
+        };
+        if hit {
+            let _ = fs_tx.send(());
+        }
+    })?;
+
     let mut app = App {
         path: path.clone(),
         name,
@@ -496,6 +602,7 @@ pub fn run_backend<B: PagedBackend>(
         meta,
         page_hashes,
         backend_status: status,
+        line_map,
         zoom: 0,
         x_frac: 0.0,
         cols: caps.cols,
@@ -538,11 +645,16 @@ pub fn run_backend<B: PagedBackend>(
         annos: Vec::new(),
         next_anno_seq: 0,
         jump_after: None,
+        emitted_top: None,
+        watcher,
+        watch_files,
+        watch_dirs: HashSet::new(),
         out: Vec::new(),
     };
     app.layout();
+    app.sync_watch(watch);
     if let Some(n) = opts.page {
-        app.goto_page(n, None);
+        app.goto_page(n, opts.pos);
     }
     if let Some(text) = opts.highlight {
         app.set_highlights(vec![ipc::Mark::new(text)], false);
@@ -561,30 +673,43 @@ pub fn run_backend<B: PagedBackend>(
 
     let input = Input::spawn()?;
 
-    let (fs_tx, fs_rx) = unbounded::<()>();
-    let file = path.clone();
-    let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
-        if let Ok(ev) = res {
-            if ev
-                .paths
-                .iter()
-                .any(|p| p == &file || p.file_name() == file.file_name())
-            {
-                let _ = fs_tx.send(());
-            }
-        }
-    })?;
-    watcher.watch(
-        path.parent().unwrap_or(Path::new(".")),
-        notify::RecursiveMode::NonRecursive,
-    )?;
-
     let result = app
         .paint(&mut screen)
         .and_then(|_| app.event_loop(&mut screen, &input, fs_rx, ipc_rx));
     app.cleanup();
     crate::screen::leave();
     result
+}
+
+/// Whether a file-watcher event path refers to the watched file `file`. The
+/// watcher records the canonical spelling, but save strategies (temp file +
+/// rename, symlinked directories) can report a different one, so a matching
+/// file name is also accepted; a false positive only costs one extra reload.
+fn watches_path(file: &Path, event: &Path) -> bool {
+    file == event || (file.file_name().is_some() && file.file_name() == event.file_name())
+}
+
+/// Anchor for a 1-based source line: the first mapped line at or after `line`,
+/// or the last anchor once `line` is past all mapped text. `None` when the
+/// backend supplies no line map.
+fn anchor_for_line(line_map: &[LineAnchor], line: usize) -> Option<LineAnchor> {
+    let last = line_map.len().checked_sub(1)?;
+    let idx = line_map.partition_point(|a| a.line < line);
+    Some(line_map[idx.min(last)])
+}
+
+/// 1-based source line at the viewport top `(page, y in page points)` from the
+/// backend's anchors: the last anchor at or above the top, or the first anchor
+/// when the top is above all text. `None` when the backend supplies no map.
+fn line_at_top(line_map: &[LineAnchor], page: usize, y: f32) -> Option<usize> {
+    let mut best: Option<LineAnchor> = None;
+    for a in line_map {
+        if a.page < page || (a.page == page && a.y <= y + 0.5) {
+            best = Some(*a);
+        }
+    }
+    let anchor = best.or_else(|| line_map.first().copied())?;
+    Some(anchor.line)
 }
 
 struct App {
@@ -598,6 +723,9 @@ struct App {
     page_hashes: Vec<Option<u64>>,
     /// Backend diagnostics shown in the status line when nothing else is set.
     backend_status: Option<String>,
+    /// Source-line anchors from the backend (`PagedBackend::line_map`); empty
+    /// for page-only backends such as PDF.
+    line_map: Vec<LineAnchor>,
     zoom: usize,
     /// Left edge of the viewport as a fraction of the page width.
     x_frac: f32,
@@ -661,6 +789,15 @@ struct App {
     next_anno_seq: u64,
     /// When the first annotation's search reply lands, jump to its first hit.
     jump_after: Option<u64>,
+    /// Last source line reported to an editor client (`top`), for dedupe.
+    emitted_top: Option<usize>,
+
+    /// File watcher for live reload, kept by the app for its whole lifetime.
+    watcher: notify::RecommendedWatcher,
+    /// Files whose change triggers a reload (shared with the watcher callback).
+    watch_files: Arc<Mutex<HashSet<PathBuf>>>,
+    /// Directories currently registered with `watcher`.
+    watch_dirs: HashSet<PathBuf>,
 
     out: Vec<u8>,
 }
@@ -1198,6 +1335,12 @@ impl App {
                 if let Some(server) = self.server(role) {
                     server.send_ready(id);
                 }
+                if role == Role::Editor && !self.line_map.is_empty() {
+                    // A fresh editor session has not agreed on a position yet;
+                    // repaint so it receives the current top line.
+                    self.emitted_top = None;
+                    return true;
+                }
                 false
             }
             ipc::Event::Command { id, role, cmd } => self.on_command(id, role, cmd),
@@ -1218,11 +1361,24 @@ impl App {
                 }
                 true
             }
-            Command::Goto(Goto::Line { .. }) => {
+            Command::Goto(Goto::Line { line }) => {
+                // Only line-addressed backends (Typst) map source lines; PDF
+                // still answers with the error below.
+                if let Some((page, landed)) = self.goto_line(line) {
+                    let ack = serde_json::json!({
+                        "line": landed,
+                        "page": page + 1,
+                        "pages": self.meta.pages,
+                    });
+                    if let Some(server) = self.server(role) {
+                        server.send_ack(id, "goto", ack);
+                    }
+                    return true;
+                }
                 if let Some(server) = self.server(role) {
                     server.send_error(
                         id,
-                        "goto line is only supported for Markdown documents; use goto page",
+                        "goto line is only supported for Markdown and Typst documents; use goto page",
                     );
                 }
                 false
@@ -1264,7 +1420,17 @@ impl App {
                 }
                 false
             }
-            Command::Sync { .. } => false,
+            Command::Sync { line } => {
+                // Editor scroll sync: line-addressed backends follow it; page
+                // backends (PDF) ignore it, as before.
+                if role == Role::Editor && self.goto_line(line).is_some() {
+                    // The editor drove this scroll; never echo it back.
+                    self.emitted_top = self.top_line();
+                    true
+                } else {
+                    false
+                }
+            }
             Command::Close => {
                 if role == Role::Editor {
                     if let Some(server) = self.server(role) {
@@ -1289,6 +1455,33 @@ impl App {
         let in_page = (y_pt * self.scale_of(p)).round().max(0.0) as u64;
         let px = self.starts[p] as u64 * self.cell.1 as u64 + in_page;
         self.set_scroll_px(px);
+    }
+
+    // ---- line addressing (Typst) ----
+
+    /// Anchor for a 1-based source line: the first mapped line at or after
+    /// `line`, or the last anchor once `line` is past all mapped text. `None`
+    /// when the backend has no line map.
+    fn anchor_for_line(&self, line: usize) -> Option<LineAnchor> {
+        anchor_for_line(&self.line_map, line)
+    }
+
+    /// Scroll to `line` through the backend's line map. Returns the 0-based
+    /// page landed on and the resolved 1-based source line.
+    fn goto_line(&mut self, line: usize) -> Option<(usize, usize)> {
+        let anchor = self.anchor_for_line(line)?;
+        let page_h = self.meta.sizes.get(anchor.page)?.1.max(1.0);
+        // Land a little above the line so it is not flush with the top edge.
+        let frac = (anchor.y / page_h - 0.05).clamp(0.0, 1.0);
+        self.goto_page(anchor.page + 1, Some(frac));
+        Some((anchor.page, anchor.line))
+    }
+
+    /// 1-based source line at the top of the viewport, when the backend maps
+    /// source lines.
+    fn top_line(&self) -> Option<usize> {
+        let (page, y) = self.top_pos();
+        line_at_top(&self.line_map, page, y)
     }
 
     fn set_highlights(&mut self, marks: Vec<ipc::Mark>, jump: bool) {
@@ -1325,7 +1518,7 @@ impl App {
     fn state(&self) -> serde_json::Value {
         let p = self.page_at(self.top);
         let (_, frac) = self.anchor();
-        serde_json::json!({
+        let mut state = serde_json::json!({
             "v": ipc::V,
             "type": "state",
             "kind": self.kind,
@@ -1345,7 +1538,12 @@ impl App {
                 "alpha": a.alpha,
                 "hits": a.hits.len(),
             })).collect::<Vec<_>>(),
-        })
+        });
+        // Line-addressed backends (Typst) report the top source line too.
+        if let Some(line) = self.top_line() {
+            state["line"] = serde_json::json!(line);
+        }
+        state
     }
 
     /// Marks to bake into a tile: agent tints first, then the search highlight
@@ -1602,11 +1800,20 @@ impl App {
                 }
                 match result {
                     Ok(doc) if doc.meta.pages > 0 => {
+                        let OpenedDoc {
+                            meta,
+                            page_hashes,
+                            status,
+                            watch,
+                            line_map,
+                        } = doc;
                         let (p, frac) = self.anchor();
                         self.glide = None;
-                        self.meta = doc.meta;
-                        self.page_hashes = doc.page_hashes;
-                        self.backend_status = doc.status;
+                        self.meta = meta;
+                        self.page_hashes = page_hashes;
+                        self.backend_status = status;
+                        self.line_map = line_map;
+                        self.sync_watch(watch);
                         self.layout();
                         self.restore(p, frac);
                         self.latency = self.edit_started.take().map(|t| t.elapsed());
@@ -1805,6 +2012,37 @@ impl App {
 
     // ---- watch ----
 
+    /// Keep the file watcher pointed at the main file plus the backend's current
+    /// dependencies: unwatch directories no longer needed, watch new ones and
+    /// swap the shared match set so the next event reflects the new document.
+    fn sync_watch(&mut self, deps: Vec<PathBuf>) {
+        let files: HashSet<PathBuf> = std::iter::once(self.path.clone())
+            .chain(deps)
+            .collect();
+        let dirs: HashSet<PathBuf> = files
+            .iter()
+            .map(|p| {
+                p.parent()
+                    .filter(|d| !d.as_os_str().is_empty())
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| PathBuf::from("."))
+            })
+            .collect();
+        for dir in self.watch_dirs.difference(&dirs) {
+            let _ = self.watcher.unwatch(dir);
+        }
+        for dir in dirs.difference(&self.watch_dirs) {
+            // A dependency in an unreadable directory must not take the
+            // watcher down; the main file's directory is watched like the
+            // others and its open already proved readable.
+            let _ = self.watcher.watch(dir, notify::RecursiveMode::NonRecursive);
+        }
+        self.watch_dirs = dirs;
+        if let Ok(mut guard) = self.watch_files.lock() {
+            *guard = files;
+        }
+    }
+
     fn request_reload(&mut self) {
         self.gen += 1;
         let _ = self.req_tx.send(Req::Open {
@@ -1912,6 +2150,16 @@ impl App {
         self.evict();
 
         let page = self.page_at(self.top);
+        // Editor scroll sync: report the top source line when the backend maps
+        // lines, deduped so frames within one screen stay quiet.
+        if let Some(line) = self.top_line() {
+            if self.emitted_top != Some(line) {
+                self.emitted_top = Some(line);
+                for server in self.servers.iter().filter(|s| s.role() == Role::Editor) {
+                    server.send_top(line, page + 1);
+                }
+            }
+        }
         let max_px = self.max_scroll_px();
         let pct = (self.scroll_px() * 100)
             .checked_div(max_px)
@@ -2143,6 +2391,131 @@ mod tests {
         assert_eq!(victims, vec![keys[0], keys[1]]);
     }
 
+    #[test]
+    fn line_anchors_resolve_goto_and_top_line() {
+        let map = [
+            LineAnchor {
+                line: 1,
+                page: 0,
+                y: 72.0,
+            },
+            LineAnchor {
+                line: 5,
+                page: 0,
+                y: 300.0,
+            },
+            LineAnchor {
+                line: 9,
+                page: 1,
+                y: 80.0,
+            },
+        ];
+        // Exact, interpolated (next label), and past-the-end lookups.
+        assert_eq!(anchor_for_line(&map, 1).unwrap().line, 1);
+        assert_eq!(anchor_for_line(&map, 3).unwrap().line, 5);
+        assert_eq!(anchor_for_line(&map, 99).unwrap().line, 9);
+        assert!(anchor_for_line(&[], 1).is_none());
+
+        // Top line: nearest anchor at or above the viewport top.
+        assert_eq!(line_at_top(&map, 0, 0.0), Some(1));
+        assert_eq!(line_at_top(&map, 0, 299.0), Some(1));
+        assert_eq!(line_at_top(&map, 0, 300.0), Some(5));
+        assert_eq!(line_at_top(&map, 0, 800.0), Some(5));
+        assert_eq!(line_at_top(&map, 1, 80.0), Some(9));
+        assert_eq!(line_at_top(&map, 1, 0.0), Some(5));
+        assert_eq!(line_at_top(&[], 0, 0.0), None);
+    }
+
+    #[test]
+    fn watcher_matches_watched_files_by_path_or_name() {
+        let watched = Path::new("/docs/main.typ");
+        assert!(watches_path(watched, Path::new("/docs/main.typ")));
+        // Atomic saves and symlinked dirs can change the spelling.
+        assert!(watches_path(watched, Path::new("/private/docs/main.typ")));
+        assert!(!watches_path(watched, Path::new("/docs/other.typ")));
+        assert!(watches_path(
+            Path::new("/docs/img/a.png"),
+            Path::new("/docs/img/a.png")
+        ));
+        assert!(!watches_path(
+            Path::new("/docs/img/a.png"),
+            Path::new("/docs/img/b.png")
+        ));
+    }
+
+    #[test]
+    fn worker_drives_the_typst_backend() {
+        use crate::typstview::TypstBackend;
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("docp-worker-typst-{}-{n}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join("main.typ");
+        std::fs::write(&path, "= Hi\n\nWorld\n").expect("write source");
+
+        let (req_tx, req_rx) = unbounded();
+        let (rep_tx, rep_rx) = unbounded();
+        let handle = std::thread::spawn(move || {
+            worker::<TypstBackend, fn(&Path) -> Result<TypstBackend>>(req_rx, rep_tx, None)
+        });
+
+        let open = |gen: u64| {
+            req_tx
+                .send(Req::Open {
+                    path: path.clone(),
+                    gen,
+                })
+                .unwrap();
+            match rep_rx.recv_timeout(Duration::from_secs(30)).unwrap() {
+                Rep::Opened { gen: g, result } if g == gen => result.expect("open/reload"),
+                _ => panic!("expected open reply for gen {gen}"),
+            }
+        };
+
+        let doc = open(0);
+        assert_eq!(doc.meta.pages, 1);
+        assert!(doc.page_hashes[0].is_some());
+        assert!(doc.status.is_none());
+        assert!(!doc.line_map.is_empty(), "expected source line anchors");
+        assert!(
+            doc.watch.iter().any(|p| p.ends_with("main.typ")),
+            "main source not reported for watching: {:?}",
+            doc.watch
+        );
+
+        req_tx
+            .send(Req::Search {
+                seq: 1,
+                needle: "World".into(),
+            })
+            .unwrap();
+        match rep_rx.recv_timeout(Duration::from_secs(30)).unwrap() {
+            Rep::Searched { seq: 1, result, .. } => assert_eq!(result.unwrap().len(), 1),
+            _ => panic!("expected search reply"),
+        }
+
+        // A compile error keeps the last good document and reports a status.
+        std::fs::write(&path, "= Broken\n#let x = (\n").expect("write broken source");
+        let broken = open(1);
+        assert_eq!(broken.meta.pages, 1);
+        assert_eq!(broken.page_hashes, doc.page_hashes);
+        assert!(
+            broken.status.as_deref().unwrap_or("").contains("error"),
+            "status: {:?}",
+            broken.status
+        );
+
+        // Fixing it rebuilds and clears the status.
+        std::fs::write(&path, "= Fixed\n\n#pagebreak()\n\nWorld\n").expect("write fixed source");
+        let fixed = open(2);
+        assert_eq!(fixed.meta.pages, 2);
+        assert!(fixed.status.is_none(), "status: {:?}", fixed.status);
+
+        drop(req_tx);
+        handle.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Minimal non-PDF backend proving the worker talks to the trait: open,
     /// page hashes, in-place reload and diagnostics.
     struct Fake {
@@ -2202,7 +2575,9 @@ mod tests {
     fn worker_drives_any_backend_through_open_reload_search() {
         let (req_tx, req_rx) = unbounded();
         let (rep_tx, rep_rx) = unbounded();
-        let handle = std::thread::spawn(move || worker::<Fake>(req_rx, rep_tx));
+        let handle = std::thread::spawn(move || {
+            worker::<Fake, fn(&Path) -> Result<Fake>>(req_rx, rep_tx, None)
+        });
 
         req_tx
             .send(Req::Open {

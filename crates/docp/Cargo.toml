@@ -21,6 +21,7 @@ rayon = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 toml = { workspace = true }
+typst = { workspace = true }
 unicode-width = { workspace = true }
 xxhash-rust = { workspace = true }
 
@@ -29,4 +30,5 @@ kgp = { path = "../kgp" }
 render-img = { path = "../render-img" }
 render-md = { path = "../render-md", features = ["syntaxes"] }
 render-pdf = { path = "../render-pdf" }
+render-typst = { path = "../render-typst" }
 termui = { path = "../termui" }
