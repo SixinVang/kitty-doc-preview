@@ -478,6 +478,8 @@ pub struct Options<'a> {
     pub ipc: Option<&'a Path>,
     /// Agent control socket (`docp ctl`).
     pub control: Option<&'a Path>,
+    /// Cap for the page width in cells (0 = fill the panel width).
+    pub max_width: usize,
 }
 
 /// Run the PDF view (kept as the default entry point for `main`).
@@ -608,6 +610,12 @@ where
         cols: caps.cols,
         rows: caps.rows,
         cell: (cw, ch),
+        max_width: if opts.max_width == 0 {
+            0
+        } else {
+            opts.max_width.clamp(8, 400)
+        },
+        width_override: None,
         starts: Vec::new(),
         page_rows: Vec::new(),
         total: 0,
@@ -732,6 +740,10 @@ struct App {
     cols: u16,
     rows: u16,
     cell: (u32, u32),
+    /// 0 means auto: fill the panel width. A non-zero value caps the page width.
+    max_width: usize,
+    /// Manual page width in cells (`+`/`-`); `None` follows the panel.
+    width_override: Option<usize>,
 
     /// Layout: first row of each page, and rows per page.
     starts: Vec<usize>,
@@ -928,8 +940,69 @@ impl App {
         gutter_for(self.meta.pages)
     }
 
-    fn page_cols(&self) -> u16 {
+    /// Available page width in cells for the current panel size.
+    fn panel_cols(&self) -> u16 {
         fit_cols(self.cols, self.meta.pages)
+    }
+
+    /// Width that follows the panel (optionally capped by config `max_width`).
+    fn auto_cols(&self) -> u16 {
+        let avail = self.panel_cols();
+        if self.max_width == 0 {
+            avail
+        } else {
+            avail
+                .min(self.max_width.min(u16::MAX as usize) as u16)
+                .max(8)
+        }
+    }
+
+    fn page_cols(&self) -> u16 {
+        match self.width_override {
+            Some(w) => w
+                .min(self.panel_cols() as usize)
+                .max(8)
+                .min(u16::MAX as usize) as u16,
+            None => self.auto_cols(),
+        }
+    }
+
+    /// `+`/`-` adjust the page width manually; `0` returns to panel width.
+    fn adjust_width(&mut self, delta: isize, screen: &mut Screen, repaint: &mut bool) {
+        let avail = self.panel_cols() as isize;
+        let lo = 8.min(avail);
+        let base = self.width_override.unwrap_or(self.page_cols() as usize) as isize;
+        let next = (base + delta * 4).clamp(lo, avail) as usize;
+        if self.width_override == Some(next) {
+            return;
+        }
+        self.set_width_override(Some(next), screen, repaint);
+        self.message = Some(format!("width {next} cols (0 = auto)"));
+    }
+
+    fn reset_width(&mut self, screen: &mut Screen, repaint: &mut bool) {
+        if self.width_override.is_none() {
+            return;
+        }
+        self.set_width_override(None, screen, repaint);
+        self.message = Some(format!("width auto ({} cols)", self.auto_cols()));
+    }
+
+    fn set_width_override(
+        &mut self,
+        width: Option<usize>,
+        screen: &mut Screen,
+        repaint: &mut bool,
+    ) {
+        let (p, frac) = self.anchor();
+        self.glide = None;
+        self.width_override = width;
+        self.clamp_x();
+        self.clear_tiles();
+        self.layout();
+        self.restore(p, frac);
+        screen.invalidate();
+        *repaint = true;
     }
 
     fn px_w(&self) -> u32 {
@@ -1160,6 +1233,9 @@ impl App {
             KeyCode::Char('p') | KeyCode::Char('[') => self.turn_page(-1, repaint),
             KeyCode::Char('z') => self.zoom_by(1, screen, repaint),
             KeyCode::Char('Z') => self.zoom_by(-1, screen, repaint),
+            KeyCode::Char('+') | KeyCode::Char('=') => self.adjust_width(1, screen, repaint),
+            KeyCode::Char('-') | KeyCode::Char('_') => self.adjust_width(-1, screen, repaint),
+            KeyCode::Char('0') => self.reset_width(screen, repaint),
             KeyCode::Char(c @ '1'..='9') => {
                 let d = c as usize - '0' as usize;
                 let p = (self.meta.pages * d / 10).min(self.meta.pages - 1);
@@ -2174,6 +2250,9 @@ impl App {
         );
         if let Some(ms) = self.last_ms {
             right.push_str(&format!(" · tile {ms:.0}ms"));
+        }
+        if self.width_override.is_some() {
+            right.push_str(&format!(" · {} cols", self.page_cols()));
         }
         if self.follow {
             right.push_str(" · follow");

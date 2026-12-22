@@ -316,6 +316,7 @@ fn main() -> Result<()> {
                 highlight: cli.highlight.as_deref(),
                 ipc: cli.ipc.as_deref(),
                 control: cli.control.as_deref(),
+                max_width: config.layout.max_width,
             },
         ),
         caps::Kind::Typst => typstview::run(
@@ -329,6 +330,7 @@ fn main() -> Result<()> {
                 ipc: cli.ipc.clone(),
                 control: cli.control.clone(),
                 typst: config.typst,
+                max_width: config.layout.max_width,
             },
         ),
     }

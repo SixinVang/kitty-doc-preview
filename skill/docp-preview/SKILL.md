@@ -183,7 +183,7 @@ keys (`j`, `d`, `]`) are better left to the user.
 |---|---|
 | `--page N` | open a PDF at page N (1-based) — matches a quoted page number |
 | `--theme terminal\|dark\|light` | `terminal` follows Rex's palette; use `dark`/`light` if contrast looks wrong |
-| `--max-width N` | cap the text column (cells); default 0 follows the pane width |
+| `--max-width N` | cap the content width (cells) for Markdown/PDF/Typst; default 0 follows the pane width |
 | `--font-sans FILE` / `--font-sans-file PATH` | different heading font |
 | `--line N` | open a flow document (Markdown/RST) at source line N (block granularity) |
 | `--highlight TEXT` | tint matches on open (same wash as `highlight`) |

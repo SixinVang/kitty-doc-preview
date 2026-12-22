@@ -147,7 +147,8 @@ again, `Esc` clear selection.
 
 PDF and Typst add: `n/p` (or `]`/`[`) next/previous page when no search is
 active · `1`–`9` jump to 10 %…90 % · `z`/`Z` zoom in/out (re-rasterised, never
-upscaled) · `h/l` pan when zoomed · `Option+J/K` instant 5-row jumps (the old
+upscaled) · `+`/`-` adjust page width · `0` reset page width to auto (fill
+panel) · `h/l` pan when zoomed · `Option+J/K` instant 5-row jumps (the old
 non-animated feel) · `r` reopen. Scroll with `j/k`/wheel is pixel-smooth. Page
 number sits in the left gutter and in the status bar.
 

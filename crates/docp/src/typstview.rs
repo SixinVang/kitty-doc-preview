@@ -45,6 +45,8 @@ pub struct Options {
     pub control: Option<PathBuf>,
     /// `[typst]` section: extra font/package search paths.
     pub typst: TypstSection,
+    /// Cap for the page width in cells (0 = fill the panel width).
+    pub max_width: usize,
 }
 
 /// World options from the `[typst]` config section. System fonts stay on:
@@ -105,6 +107,7 @@ pub fn run(file: &Path, caps: Caps, theme: Theme, opts: Options) -> Result<()> {
         highlight: opts.highlight.as_deref(),
         ipc: opts.ipc.as_deref(),
         control: opts.control.as_deref(),
+        max_width: opts.max_width,
     };
     pagedview::run_backend_with::<TypstBackend, _>(file, caps, theme, paged, move |path| {
         TypstBackend::open_with(path, &world)
