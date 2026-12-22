@@ -1,12 +1,14 @@
-//! PDF view: paged layout at fit-width, viewport tile rasterisation, page
-//! navigation, zoom and live reload.
+//! Paged view: fit-width layout, viewport tile rasterisation, page navigation,
+//! zoom and live reload, driven by a [`PagedBackend`] document backend (PDF
+//! today, Typst later).
 //!
 //! Layout is pure geometry (page sizes in points + zoom); pixels arrive later
-//! as tiles from a dedicated render thread that owns the non-`Sync` MuPDF
-//! document. Only the visible tiles (plus a small prefetch) are rasterised,
-//! and the cache is bounded by both tile count and decoded pixel area. The
-//! cell size is re-synced after resizes: a tile's pixel aspect must match its
-//! c*r placement or the terminal letterboxes it (visible as background bands).
+//! as tiles from a dedicated render thread that owns the backend document
+//! (MuPDF's document is not `Sync`). Only the visible tiles (plus a small
+//! prefetch) are rasterised, and the cache is bounded by both tile count and
+//! decoded pixel area. The cell size is re-synced after resizes: a tile's
+//! pixel aspect must match its c*r placement or the terminal letterboxes it
+//! (visible as background bands).
 
 use crate::caps::Caps;
 use crate::input::Input;
@@ -17,6 +19,7 @@ use anyhow::{bail, Context, Result};
 use crossbeam_channel::{select, unbounded, Receiver, Sender};
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind};
 use docmodel::{Attrs, Theme};
+use image::RgbaImage;
 use notify::Watcher;
 use render_pdf::{Hit, Mark, Meta, Pdf};
 use std::collections::{HashMap, HashSet};
@@ -54,9 +57,101 @@ const CACHE_TILES: usize = 32;
 const CACHE_PIXELS: u64 = 48_000_000;
 const ZOOMS: [f32; 7] = [1.0, 1.25, 1.5, 2.0, 2.5, 3.0, 4.0];
 
+/// Backend contract for the paged viewing engine.
+///
+/// The engine owns layout, tile caching, scrolling, search state, IPC and
+/// gliding; a backend owns the document and answers metadata, tile
+/// rasterisation, text search and reload. [`Pdf`] is the PDF implementation
+/// (`render_pdf`); a Typst backend implements the same contract. The backend
+/// value lives on the render thread only, so it need not be `Send` or `Sync`.
+pub trait PagedBackend {
+    /// Short backend name, used in `state.kind` and the render thread name.
+    const KIND: &'static str = "pdf";
+
+    /// Open `path` for the first time.
+    fn open(path: &Path) -> Result<Self>
+    where
+        Self: Sized;
+
+    /// Page count and page sizes in points, in page order.
+    fn meta(&self) -> &Meta;
+
+    /// Content hash for one page (0-based). When a backend supplies `Some`,
+    /// tiles for unchanged pages keep their cache entries across a reload
+    /// while changed pages invalidate; when `None`, every reload invalidates
+    /// all tiles (document generation is used instead).
+    fn page_hash(&self, page: usize) -> Option<u64> {
+        let _ = page;
+        None
+    }
+
+    /// Rasterise the device-pixel band `[x0, x0 + w) x [y0, y0 + h)` of
+    /// `page` at `scale` pixels per point, with `marks` baked into the pixels.
+    #[allow(clippy::too_many_arguments)]
+    fn render_band(
+        &mut self,
+        page: usize,
+        scale: f32,
+        x0: u32,
+        y0: u32,
+        w: u32,
+        h: u32,
+        marks: &[Mark],
+    ) -> Result<RgbaImage>;
+
+    /// Search every page; hits are in page order and page-space points.
+    fn search(&mut self, needle: &str) -> Result<Vec<(usize, Hit)>>;
+
+    /// Reopen `path` in place for live reload, returning the new metadata.
+    /// On failure the previous document should remain usable.
+    fn reload(&mut self, path: &Path) -> Result<Meta>;
+
+    /// Optional diagnostics for the status line (e.g. Typst compile errors).
+    /// `None` when there is nothing to report; the PDF backend has none.
+    fn status(&self) -> Option<String> {
+        None
+    }
+}
+
+impl PagedBackend for Pdf {
+    const KIND: &'static str = "pdf";
+
+    fn open(path: &Path) -> Result<Self> {
+        Pdf::open(path)
+    }
+
+    fn meta(&self) -> &Meta {
+        Pdf::meta(self)
+    }
+
+    fn render_band(
+        &mut self,
+        page: usize,
+        scale: f32,
+        x0: u32,
+        y0: u32,
+        w: u32,
+        h: u32,
+        marks: &[Mark],
+    ) -> Result<RgbaImage> {
+        Pdf::render_band(self, page, scale, x0, y0, w, h, marks)
+    }
+
+    fn search(&mut self, needle: &str) -> Result<Vec<(usize, Hit)>> {
+        Pdf::search(self, needle)
+    }
+
+    fn reload(&mut self, path: &Path) -> Result<Meta> {
+        let next = Pdf::open(path)?;
+        let meta = next.meta().clone();
+        *self = next;
+        Ok(meta)
+    }
+}
+
 /// Identifies one raster tile. `px_w` covers zoom + cell width; `cell_h`
 /// covers the tile's pixel height.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
 struct TileKey {
     page: u32,
     idx: u32,
@@ -65,11 +160,121 @@ struct TileKey {
     /// Horizontal offset into the page, in device pixels at the current scale.
     x: u32,
     /// Document generation; bumps on reload so tiles from the old file are
-    /// never shown against the new one.
+    /// never shown against the new one. When the backend supplies a page
+    /// content hash this field is pinned to 0 and the hash takes over.
     gen: u64,
+    /// Page content hash (`PagedBackend::page_hash`) when the backend
+    /// supplies one; `None` for backends that invalidate per generation.
+    page_hash: Option<u64>,
     /// Highlight generation; bumps when search hits or the current hit
     /// change, because highlights are baked into the rasterised tile.
     hgen: u64,
+}
+
+/// Document-version fields of a tile key. A content hash is authoritative
+/// across reloads (unchanged pages keep their tiles); without one the reload
+/// generation invalidates every tile.
+fn tile_version(gen: u64, page_hash: Option<u64>) -> (u64, Option<u64>) {
+    match page_hash {
+        Some(hash) => (0, Some(hash)),
+        None => (gen, None),
+    }
+}
+
+/// Whether a cached tile `key` still matches the current-view key `view`.
+/// Page and index select the tile; everything else is its render state.
+fn tile_key_current(key: &TileKey, view: &TileKey) -> bool {
+    key.page == view.page
+        && key.idx == view.idx
+        && key.px_w == view.px_w
+        && key.cell_h == view.cell_h
+        && key.x == view.x
+        && key.hgen == view.hgen
+        && key.gen == view.gen
+        && key.page_hash == view.page_hash
+}
+
+/// Page-number gutter: a space, the digits, and a space. Grows with the
+/// page count so a 1000-page document never writes past the terminal edge.
+fn gutter_for(pages: usize) -> usize {
+    (pages.to_string().len() + 1).max(MIN_GUTTER)
+}
+
+/// Fit-width columns: terminal width minus the page-number gutter and the
+/// right margin, never below 8.
+fn fit_cols(cols: u16, pages: usize) -> u16 {
+    cols.saturating_sub((gutter_for(pages) + RIGHT) as u16)
+        .max(8)
+}
+
+/// Fit-width scale in pixels per point: the page is normalised to the viewport
+/// pixel width times `zoom`, independent of its own width.
+fn page_scale(page_w: f32, px_w: u32, zoom: f32) -> f32 {
+    px_w as f32 / page_w.max(1.0) * zoom
+}
+
+/// Terminal rows a page occupies at `scale` with `cell_h`-pixel cells.
+fn page_rows(page_h: f32, scale: f32, cell_h: u32) -> usize {
+    (page_h * scale / cell_h.max(1) as f32)
+        .ceil()
+        .max(1.0) as usize
+}
+
+/// Page layout in terminal rows: the first row of each page and its height.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct PageGeometry {
+    starts: Vec<usize>,
+    page_rows: Vec<usize>,
+    total: usize,
+}
+
+impl PageGeometry {
+    /// Lay pages out vertically at fit-width with `GAP` blank rows between
+    /// them. Pure geometry: no terminal or backend state.
+    fn build(sizes: &[(f32, f32)], px_w: u32, cell_h: u32, zoom: f32) -> PageGeometry {
+        let mut g = PageGeometry::default();
+        let mut y = 0;
+        for (i, &(w, h)) in sizes.iter().enumerate() {
+            g.starts.push(y);
+            let rows = page_rows(h, page_scale(w, px_w, zoom), cell_h);
+            g.page_rows.push(rows);
+            y += rows;
+            if i + 1 < sizes.len() {
+                y += GAP;
+            }
+        }
+        g.total = y;
+        g
+    }
+}
+
+/// Pick tiles to evict: least recently used first, never a visible tile,
+/// until the cache is within both the tile-count and decoded-pixel budgets.
+fn evicted_tiles(
+    tiles: &HashMap<TileKey, Tile>,
+    visible: &HashSet<TileKey>,
+    max_tiles: usize,
+    max_pixels: u64,
+) -> Vec<TileKey> {
+    let mut count = tiles.len();
+    let mut px: u64 = tiles.values().map(|t| t.px).sum();
+    let mut candidates: Vec<(u64, TileKey)> = tiles
+        .iter()
+        .filter(|(k, _)| !visible.contains(*k))
+        .map(|(k, t)| (t.used, *k))
+        .collect();
+    candidates.sort_by_key(|(used, key)| (*used, *key));
+    let mut out = Vec::new();
+    for (_, key) in candidates {
+        if count <= max_tiles && px <= max_pixels {
+            break;
+        }
+        let freed = tiles.get(&key).map(|t| t.px).unwrap_or(0);
+        px = px.saturating_sub(freed);
+        count = count.saturating_sub(1);
+        out.push(key);
+    }
+    out
 }
 
 struct Tile {
@@ -112,32 +317,62 @@ enum Req {
 enum Rep {
     Opened {
         gen: u64,
-        result: Result<Meta, String>,
+        result: Result<OpenedDoc, String>,
     },
     Tile {
         key: TileKey,
         result: Result<Vec<u8>, String>,
         ms: f32,
+        /// Backend diagnostics after this request (Typst compile errors).
+        status: Option<String>,
     },
     Searched {
         seq: u64,
         result: Result<Vec<(usize, Hit)>, String>,
+        status: Option<String>,
     },
 }
 
-/// The render thread owns the document and answers open and tile requests.
-fn worker(rx: Receiver<Req>, tx: Sender<Rep>) {
-    let mut pdf: Option<Pdf> = None;
+/// What the render thread reports when a document opens or reloads.
+struct OpenedDoc {
+    meta: Meta,
+    /// Per-page content hash supplied by the backend, page-ordered.
+    page_hashes: Vec<Option<u64>>,
+    status: Option<String>,
+}
+
+/// Snapshot metadata, page hashes and diagnostics from an open backend.
+fn describe<B: PagedBackend>(backend: &B, meta: Meta) -> OpenedDoc {
+    let page_hashes = (0..meta.pages).map(|i| backend.page_hash(i)).collect();
+    OpenedDoc {
+        meta,
+        page_hashes,
+        status: backend.status(),
+    }
+}
+
+/// The render thread owns the document and answers open, render and search
+/// requests. It is generic over the backend so the same engine can drive the
+/// PDF library and, later, Typst.
+fn worker<B: PagedBackend>(rx: Receiver<Req>, tx: Sender<Rep>) {
+    let mut backend: Option<B> = None;
     while let Ok(req) = rx.recv() {
         match req {
             Req::Open { path, gen } => {
-                let result = Pdf::open(&path)
-                    .map(|p| {
-                        let meta = p.meta().clone();
-                        pdf = Some(p);
-                        meta
-                    })
-                    .map_err(|e| format!("{e:#}"));
+                let result = if gen == 0 || backend.is_none() {
+                    B::open(&path)
+                        .map(|b| {
+                            let doc = describe(&b, b.meta().clone());
+                            backend = Some(b);
+                            doc
+                        })
+                        .map_err(|e| format!("{e:#}"))
+                } else {
+                    let b = backend.as_mut().expect("checked above");
+                    b.reload(&path)
+                        .map(|meta| describe(b, meta))
+                        .map_err(|e| format!("{e:#}"))
+                };
                 let _ = tx.send(Rep::Opened { gen, result });
             }
             Req::Render {
@@ -151,22 +386,33 @@ fn worker(rx: Receiver<Req>, tx: Sender<Rep>) {
                 marks,
             } => {
                 let start = Instant::now();
-                let result = match pdf.as_mut() {
-                    Some(p) => p
+                let result = match backend.as_mut() {
+                    Some(b) => b
                         .render_band(page, scale, x0, y0, w, h, &marks)
                         .and_then(|img| render_img::encode_png(&img)),
                     None => Err(anyhow::anyhow!("document is not open")),
                 }
                 .map_err(|e| format!("{e:#}"));
                 let ms = start.elapsed().as_secs_f32() * 1000.0;
-                let _ = tx.send(Rep::Tile { key, result, ms });
+                let status = backend.as_ref().and_then(|b| b.status());
+                let _ = tx.send(Rep::Tile {
+                    key,
+                    result,
+                    ms,
+                    status,
+                });
             }
             Req::Search { seq, needle } => {
-                let result = match pdf.as_mut() {
-                    Some(p) => p.search(&needle).map_err(|e| format!("{e:#}")),
+                let result = match backend.as_mut() {
+                    Some(b) => b.search(&needle).map_err(|e| format!("{e:#}")),
                     None => Err("document is not open".to_string()),
                 };
-                let _ = tx.send(Rep::Searched { seq, result });
+                let status = backend.as_ref().and_then(|b| b.status());
+                let _ = tx.send(Rep::Searched {
+                    seq,
+                    result,
+                    status,
+                });
             }
         }
     }
@@ -184,7 +430,19 @@ pub struct Options<'a> {
     pub control: Option<&'a Path>,
 }
 
-pub fn run(path: &Path, mut caps: Caps, theme: Theme, opts: Options<'_>) -> Result<()> {
+/// Run the PDF view (kept as the default entry point for `main`).
+pub fn run(path: &Path, caps: Caps, theme: Theme, opts: Options<'_>) -> Result<()> {
+    run_backend::<Pdf>(path, caps, theme, opts)
+}
+
+/// Run the paged view with any [`PagedBackend`]. Typst support (N6) calls this
+/// with its own backend type; `run` is the PDF instantiation.
+pub fn run_backend<B: PagedBackend>(
+    path: &Path,
+    mut caps: Caps,
+    theme: Theme,
+    opts: Options<'_>,
+) -> Result<()> {
     crate::caps::settle(&mut caps);
     let path = std::fs::canonicalize(path).context("canonicalize")?;
     let name = path
@@ -196,18 +454,26 @@ pub fn run(path: &Path, mut caps: Caps, theme: Theme, opts: Options<'_>) -> Resu
     let (req_tx, req_rx) = unbounded();
     let (rep_tx, rep_rx) = unbounded();
     std::thread::Builder::new()
-        .name("pdf-render".into())
-        .spawn(move || worker(req_rx, rep_tx))
-        .context("spawn pdf render thread")?;
+        .name(format!("{}-render", B::KIND))
+        .spawn(move || worker::<B>(req_rx, rep_tx))
+        .with_context(|| format!("spawn {} render thread", B::KIND))?;
     req_tx.send(Req::Open {
         path: path.clone(),
         gen: 0,
     })?;
-    let meta = match rep_rx.recv_timeout(Duration::from_secs(30)) {
+    let opened = match rep_rx.recv_timeout(Duration::from_secs(30)) {
         Ok(Rep::Opened { gen: 0, result }) => result.map_err(anyhow::Error::msg)?,
-        Ok(_) => bail!("unexpected reply from the pdf render thread"),
-        Err(e) => bail!("pdf render thread did not answer: {e}"),
+        Ok(_) => bail!("unexpected reply from the {} render thread", B::KIND),
+        Err(e) => bail!("{} render thread did not answer: {e}", B::KIND),
     };
+    let OpenedDoc {
+        meta,
+        page_hashes,
+        status,
+    } = opened;
+    if meta.pages == 0 {
+        bail!("{} has no pages", B::KIND);
+    }
 
     // Both sockets feed one channel; the role tag only affects where `ready`
     // and `top` go (PDF has no editor sync, but `--ipc` still accepts commands).
@@ -225,8 +491,11 @@ pub fn run(path: &Path, mut caps: Caps, theme: Theme, opts: Options<'_>) -> Resu
     let mut app = App {
         path: path.clone(),
         name,
+        kind: B::KIND,
         theme,
         meta,
+        page_hashes,
+        backend_status: status,
         zoom: 0,
         x_frac: 0.0,
         cols: caps.cols,
@@ -321,8 +590,14 @@ pub fn run(path: &Path, mut caps: Caps, theme: Theme, opts: Options<'_>) -> Resu
 struct App {
     path: PathBuf,
     name: String,
+    /// Short backend name (`PagedBackend::KIND`) for `state.kind`.
+    kind: &'static str,
     theme: Theme,
     meta: Meta,
+    /// Per-page content hashes from the backend (page-ordered).
+    page_hashes: Vec<Option<u64>>,
+    /// Backend diagnostics shown in the status line when nothing else is set.
+    backend_status: Option<String>,
     zoom: usize,
     /// Left edge of the viewport as a fraction of the page width.
     x_frac: f32,
@@ -513,13 +788,11 @@ impl App {
     /// Page-number gutter: a space, the digits, and a space. Grows with the
     /// page count so a 1000-page document never writes past the terminal edge.
     fn gutter(&self) -> usize {
-        (self.meta.pages.to_string().len() + 1).max(MIN_GUTTER)
+        gutter_for(self.meta.pages)
     }
 
     fn page_cols(&self) -> u16 {
-        self.cols
-            .saturating_sub((self.gutter() + RIGHT) as u16)
-            .max(8)
+        fit_cols(self.cols, self.meta.pages)
     }
 
     fn px_w(&self) -> u32 {
@@ -528,7 +801,7 @@ impl App {
 
     fn scale_of(&self, page: usize) -> f32 {
         let (w, _) = self.meta.sizes[page];
-        self.px_w() as f32 / w.max(1.0) * ZOOMS[self.zoom]
+        page_scale(w, self.px_w(), ZOOMS[self.zoom])
     }
 
     /// Device-pixel x of the page under the left edge of the viewport.
@@ -547,13 +820,6 @@ impl App {
         self.x_frac = self.x_frac.clamp(0.0, self.max_x_frac());
     }
 
-    fn page_rows_at(&self, page: usize) -> usize {
-        let (_, h) = self.meta.sizes[page];
-        (h * self.scale_of(page) / self.cell.1.max(1) as f32)
-            .ceil()
-            .max(1.0) as usize
-    }
-
     fn tiles_in_page(&self, page: usize) -> usize {
         self.page_rows[page].div_ceil(TILE_ROWS)
     }
@@ -565,31 +831,30 @@ impl App {
     }
 
     fn tile_key(&self, page: usize, row_in_page: usize) -> TileKey {
+        let hash = self.page_hashes.get(page).copied().flatten();
+        let (gen, page_hash) = tile_version(self.gen, hash);
         TileKey {
             page: page as u32,
             idx: (row_in_page / TILE_ROWS) as u32,
             px_w: self.px_w(),
             cell_h: self.cell.1,
             x: self.x_off(),
-            gen: self.gen,
+            gen,
+            page_hash,
             hgen: self.hgen,
         }
     }
 
     fn layout(&mut self) {
-        self.starts.clear();
-        self.page_rows.clear();
-        let mut y = 0;
-        for p in 0..self.meta.pages {
-            self.starts.push(y);
-            let rows = self.page_rows_at(p);
-            self.page_rows.push(rows);
-            y += rows;
-            if p + 1 < self.meta.pages {
-                y += GAP;
-            }
-        }
-        self.total = y;
+        let g = PageGeometry::build(
+            &self.meta.sizes,
+            self.px_w(),
+            self.cell.1,
+            ZOOMS[self.zoom],
+        );
+        self.starts = g.starts;
+        self.page_rows = g.page_rows;
+        self.total = g.total;
     }
 
     fn page_at(&self, row: usize) -> usize {
@@ -1063,7 +1328,7 @@ impl App {
         serde_json::json!({
             "v": ipc::V,
             "type": "state",
-            "kind": "pdf",
+            "kind": self.kind,
             "file": self.path.display().to_string(),
             "page": p + 1,
             "pages": self.meta.pages,
@@ -1323,13 +1588,10 @@ impl App {
     }
 
     fn valid(&self, key: TileKey) -> bool {
-        key.gen == self.gen
-            && key.hgen == self.hgen
-            && key.px_w == self.px_w()
-            && key.cell_h == self.cell.1
-            && key.x == self.x_off()
-            && (key.page as usize) < self.meta.pages
-            && (key.idx as usize) < self.tiles_in_page(key.page as usize)
+        let page = key.page as usize;
+        page < self.meta.pages
+            && (key.idx as usize) < self.tiles_in_page(page)
+            && tile_key_current(&key, &self.tile_key(page, key.idx as usize * TILE_ROWS))
     }
 
     fn on_done(&mut self, screen: &mut Screen, rep: Rep) -> bool {
@@ -1339,11 +1601,12 @@ impl App {
                     return false;
                 }
                 match result {
-                    Ok(meta) if meta.pages > 0 => {
+                    Ok(doc) if doc.meta.pages > 0 => {
                         let (p, frac) = self.anchor();
                         self.glide = None;
-                        self.meta = meta;
-                        self.clear_tiles();
+                        self.meta = doc.meta;
+                        self.page_hashes = doc.page_hashes;
+                        self.backend_status = doc.status;
                         self.layout();
                         self.restore(p, frac);
                         self.latency = self.edit_started.take().map(|t| t.elapsed());
@@ -1366,11 +1629,14 @@ impl App {
                                 .collect();
                             self.set_highlights(marks, false);
                         }
+                        // Drop tiles the new document invalidated; content-hashed
+                        // pages that did not change keep their cache entries.
+                        self.prune_tiles();
                         screen.invalidate();
                         true
                     }
                     Ok(_) => {
-                        self.message = Some("pdf has no pages".into());
+                        self.message = Some(format!("{} has no pages", self.kind));
                         false
                     }
                     Err(e) => {
@@ -1379,8 +1645,14 @@ impl App {
                     }
                 }
             }
-            Rep::Tile { key, result, ms } => {
+            Rep::Tile {
+                key,
+                result,
+                ms,
+                status,
+            } => {
                 self.pending.remove(&key);
+                self.backend_status = status;
                 if !self.valid(key) {
                     return false;
                 }
@@ -1390,7 +1662,8 @@ impl App {
                         if let Some(dir) = std::env::var_os("DOCP_DUMP_RASTER") {
                             let _ = std::fs::write(
                                 std::path::Path::new(&dir).join(format!(
-                                    "pdf-p{}-t{}-x{}-{}.png",
+                                    "{}-p{}-t{}-x{}-{}.png",
+                                    self.kind,
                                     key.page + 1,
                                     key.idx,
                                     key.x,
@@ -1426,7 +1699,12 @@ impl App {
                     }
                 }
             }
-            Rep::Searched { seq, result } => {
+            Rep::Searched {
+                seq,
+                result,
+                status,
+            } => {
+                self.backend_status = status;
                 if self.search_pending == Some(seq) {
                     self.search_pending = None;
                     match result {
@@ -1474,20 +1752,10 @@ impl App {
     }
 
     fn evict(&mut self) {
-        let mut px: u64 = self.tiles.values().map(|t| t.px).sum();
-        while self.tiles.len() > CACHE_TILES || px > CACHE_PIXELS {
-            let victim = self
-                .tiles
-                .iter()
-                .filter(|(k, _)| !self.visible.contains(*k))
-                .min_by_key(|(_, t)| t.used)
-                .map(|(k, t)| (*k, t.id, t.px));
-            let Some((key, id, freed)) = victim else {
-                break;
-            };
-            px = px.saturating_sub(freed);
-            self.tiles.remove(&key);
-            kgp::delete(&mut self.out, id);
+        for key in evicted_tiles(&self.tiles, &self.visible, CACHE_TILES, CACHE_PIXELS) {
+            if let Some(t) = self.tiles.remove(&key) {
+                kgp::delete(&mut self.out, t.id);
+            }
         }
     }
 
@@ -1500,6 +1768,40 @@ impl App {
         self.visible.clear();
         self.placed.clear();
     }
+
+    /// Drop cached tiles and in-flight requests invalid under the current
+    /// metadata/page hashes. Tiles for content-hashed pages that did not
+    /// change keep their cache entry (and terminal image) across a reload.
+    fn prune_tiles(&mut self) {
+        let stale: Vec<TileKey> = self
+            .tiles
+            .keys()
+            .copied()
+            .filter(|k| !self.valid(*k))
+            .collect();
+        for key in stale {
+            if let Some(t) = self.tiles.remove(&key) {
+                kgp::delete(&mut self.out, t.id);
+            }
+        }
+        let stale_pending: Vec<TileKey> = self
+            .pending
+            .iter()
+            .copied()
+            .filter(|k| !self.valid(*k))
+            .collect();
+        for key in stale_pending {
+            self.pending.remove(&key);
+        }
+        let stale_failed: Vec<TileKey> = self
+            .failed
+            .iter()
+            .copied()
+            .filter(|k| !self.valid(*k))
+            .collect();
+        for key in stale_failed {
+            self.failed.remove(&key);
+        }    }
 
     // ---- watch ----
 
@@ -1639,9 +1941,10 @@ impl App {
         let left = if let Some(p) = &self.prompt {
             format!("{} {}", self.name, p.label())
         } else {
-            match &self.message {
-                Some(m) => format!("{} · {m}", self.name),
-                None => self.name.clone(),
+            match (&self.message, &self.backend_status) {
+                (Some(m), _) => format!("{} · {m}", self.name),
+                (None, Some(s)) => format!("{} · {s}", self.name),
+                (None, None) => self.name.clone(),
             }
         };
         screen.paint(
@@ -1661,5 +1964,291 @@ impl App {
         }
         use std::io::Write;
         let _ = std::io::stdout().write_all(&out);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(page: u32, idx: u32, gen: u64, page_hash: Option<u64>) -> TileKey {
+        let (gen, page_hash) = tile_version(gen, page_hash);
+        TileKey {
+            page,
+            idx,
+            px_w: 800,
+            cell_h: 16,
+            x: 0,
+            gen,
+            page_hash,
+            hgen: 0,
+        }
+    }
+
+    fn tile(id: u32, used: u64, px: u64) -> Tile {
+        Tile {
+            id,
+            cols: 40,
+            used,
+            px,
+        }
+    }
+
+    #[test]
+    fn gutter_grows_with_page_digits() {
+        assert_eq!(gutter_for(1), MIN_GUTTER);
+        assert_eq!(gutter_for(9), MIN_GUTTER);
+        assert_eq!(gutter_for(999), MIN_GUTTER);
+        assert_eq!(gutter_for(1000), 5);
+        assert_eq!(gutter_for(10_000), 6);
+    }
+
+    #[test]
+    fn fit_cols_reserves_gutter_and_right_margin() {
+        assert_eq!(fit_cols(80, 1), 80 - (MIN_GUTTER + RIGHT) as u16);
+        assert_eq!(fit_cols(80, 10_000), 80 - 7);
+        // Narrow terminals bottom out at 8 columns for the page.
+        assert_eq!(fit_cols(10, 1), 8);
+        assert_eq!(fit_cols(4, 1), 8);
+    }
+
+    #[test]
+    fn page_scale_is_fit_width_and_zoom() {
+        assert_eq!(page_scale(200.0, 400, 1.0), 2.0);
+        assert_eq!(page_scale(100.0, 400, 1.0), 4.0);
+        assert_eq!(page_scale(200.0, 400, 2.0), 4.0);
+        // A zero-width page must not divide by zero or shrink below 1pt.
+        assert_eq!(page_scale(0.0, 100, 1.0), 100.0);
+    }
+
+    #[test]
+    fn page_rows_rounds_up_and_floors_at_one() {
+        assert_eq!(page_rows(300.0, 2.0, 20), 30);
+        assert_eq!(page_rows(301.0, 2.0, 20), 31);
+        assert_eq!(page_rows(1.0, 0.1, 20), 1);
+    }
+
+    #[test]
+    fn layout_geometry_places_pages_with_gap() {
+        let sizes = [(200.0, 300.0), (100.0, 600.0)];
+        let g = PageGeometry::build(&sizes, 400, 20, 1.0);
+        // Page 0: scale 400/200 = 2, 300*2/20 = 30 rows.
+        // Page 1: scale 400/100 = 4, 600*4/20 = 120 rows, after one GAP row.
+        assert_eq!(g.starts, vec![0, 31]);
+        assert_eq!(g.page_rows, vec![30, 120]);
+        assert_eq!(g.total, 151);
+    }
+
+    #[test]
+    fn layout_zoom_doubles_page_rows() {
+        let sizes = [(200.0, 300.0), (100.0, 600.0)];
+        let g = PageGeometry::build(&sizes, 400, 20, 2.0);
+        assert_eq!(g.starts, vec![0, 61]);
+        assert_eq!(g.page_rows, vec![60, 240]);
+        assert_eq!(g.total, 301);
+    }
+
+    #[test]
+    fn tile_version_prefers_page_hash_over_generation() {
+        // Unchanged page hash: same key across reloads even with a new gen.
+        assert_eq!(tile_version(3, Some(42)), tile_version(4, Some(42)));
+        // Changed page hash: new key even within the same generation.
+        assert_ne!(tile_version(3, Some(42)), tile_version(3, Some(43)));
+        // No hash: generation invalidates everything on reload.
+        assert_ne!(tile_version(3, None), tile_version(4, None));
+        assert_eq!(tile_version(3, None), tile_version(3, None));
+        // Switching hash mode invalidates as well.
+        assert_ne!(tile_version(3, None), tile_version(3, Some(42)));
+    }
+
+    #[test]
+    fn tile_key_invalidation_on_page_hash_change() {
+        let cached = key(2, 1, 1, Some(0xabc));
+        // Same page content after a reload keeps the cached tile.
+        let same = key(2, 1, 2, Some(0xabc));
+        assert!(tile_key_current(&cached, &same));
+        // Content changed: the tile must be re-rendered.
+        let changed = key(2, 1, 2, Some(0xdef));
+        assert!(!tile_key_current(&cached, &changed));
+        // Backend without content hashes invalidates by generation.
+        let pdf_old = key(2, 1, 1, None);
+        assert!(!tile_key_current(&pdf_old, &key(2, 1, 2, None)));
+        assert!(tile_key_current(&pdf_old, &key(2, 1, 1, None)));
+    }
+
+    #[test]
+    fn tile_key_invalidates_on_view_and_mark_changes() {
+        let base = key(2, 1, 1, Some(7));
+        let mut other = base;
+        other.hgen = 1;
+        assert!(!tile_key_current(&base, &other));
+        let mut other = base;
+        other.px_w += 1;
+        assert!(!tile_key_current(&base, &other));
+        let mut other = base;
+        other.cell_h += 1;
+        assert!(!tile_key_current(&base, &other));
+        let mut other = base;
+        other.x += 1;
+        assert!(!tile_key_current(&base, &other));
+        let mut other = base;
+        other.page = 3;
+        assert!(!tile_key_current(&base, &other));
+        let mut other = base;
+        other.idx = 2;
+        assert!(!tile_key_current(&base, &other));
+    }
+
+    #[test]
+    fn cache_evicts_least_recently_used_first() {
+        let keys: Vec<TileKey> = (0..4).map(|i| key(i, 0, 1, None)).collect();
+        let tiles: HashMap<TileKey, Tile> = keys
+            .iter()
+            .enumerate()
+            .map(|(i, k)| (*k, tile(i as u32 + 1, i as u64 + 1, 10)))
+            .collect();
+        let visible = HashSet::new();
+        let victims = evicted_tiles(&tiles, &visible, 2, u64::MAX);
+        assert_eq!(victims, vec![keys[0], keys[1]]);
+    }
+
+    #[test]
+    fn cache_never_evicts_visible_tiles() {
+        let keys: Vec<TileKey> = (0..4).map(|i| key(i, 0, 1, None)).collect();
+        let tiles: HashMap<TileKey, Tile> = keys
+            .iter()
+            .enumerate()
+            .map(|(i, k)| (*k, tile(i as u32 + 1, i as u64 + 1, 10)))
+            .collect();
+        let visible: HashSet<TileKey> = [keys[0]].into_iter().collect();
+        let victims = evicted_tiles(&tiles, &visible, 2, u64::MAX);
+        assert_eq!(victims, vec![keys[1], keys[2]]);
+        // With every tile visible nothing can be evicted even over budget.
+        let all: HashSet<TileKey> = keys.iter().copied().collect();
+        assert!(evicted_tiles(&tiles, &all, 1, 0).is_empty());
+    }
+
+    #[test]
+    fn cache_evicts_to_pixel_budget() {
+        let keys: Vec<TileKey> = (0..4).map(|i| key(i, 0, 1, None)).collect();
+        let pxs = [50, 200, 100, 100];
+        let tiles: HashMap<TileKey, Tile> = keys
+            .iter()
+            .enumerate()
+            .map(|(i, k)| (*k, tile(i as u32 + 1, i as u64 + 1, pxs[i])))
+            .collect();
+        let visible = HashSet::new();
+        // Total 450 px; evicting the two oldest frees 250 and leaves 200.
+        let victims = evicted_tiles(&tiles, &visible, CACHE_TILES, 300);
+        assert_eq!(victims, vec![keys[0], keys[1]]);
+    }
+
+    /// Minimal non-PDF backend proving the worker talks to the trait: open,
+    /// page hashes, in-place reload and diagnostics.
+    struct Fake {
+        meta: Meta,
+        loads: usize,
+    }
+
+    impl PagedBackend for Fake {
+        const KIND: &'static str = "fake";
+
+        fn open(_path: &Path) -> Result<Self> {
+            Ok(Fake {
+                meta: Meta {
+                    pages: 2,
+                    sizes: vec![(100.0, 200.0), (100.0, 300.0)],
+                },
+                loads: 1,
+            })
+        }
+
+        fn meta(&self) -> &Meta {
+            &self.meta
+        }
+
+        fn page_hash(&self, page: usize) -> Option<u64> {
+            Some(page as u64 + 1)
+        }
+
+        fn render_band(
+            &mut self,
+            _page: usize,
+            _scale: f32,
+            _x0: u32,
+            _y0: u32,
+            _w: u32,
+            _h: u32,
+            _marks: &[Mark],
+        ) -> Result<RgbaImage> {
+            anyhow::bail!("fake backend does not render")
+        }
+
+        fn search(&mut self, _needle: &str) -> Result<Vec<(usize, Hit)>> {
+            Ok(Vec::new())
+        }
+
+        fn reload(&mut self, _path: &Path) -> Result<Meta> {
+            self.loads += 1;
+            Ok(self.meta.clone())
+        }
+
+        fn status(&self) -> Option<String> {
+            Some(format!("loads={}", self.loads))
+        }
+    }
+
+    #[test]
+    fn worker_drives_any_backend_through_open_reload_search() {
+        let (req_tx, req_rx) = unbounded();
+        let (rep_tx, rep_rx) = unbounded();
+        let handle = std::thread::spawn(move || worker::<Fake>(req_rx, rep_tx));
+
+        req_tx
+            .send(Req::Open {
+                path: PathBuf::from("fake.doc"),
+                gen: 0,
+            })
+            .unwrap();
+        let opened = match rep_rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+            Rep::Opened { gen: 0, result } => result.expect("open"),
+            _ => panic!("expected open reply"),
+        };
+        assert_eq!(opened.meta.pages, 2);
+        assert_eq!(opened.page_hashes, vec![Some(1), Some(2)]);
+        assert_eq!(opened.status.as_deref(), Some("loads=1"));
+
+        req_tx
+            .send(Req::Open {
+                path: PathBuf::from("fake.doc"),
+                gen: 1,
+            })
+            .unwrap();
+        let reopened = match rep_rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+            Rep::Opened { gen: 1, result } => result.expect("reload"),
+            _ => panic!("expected reload reply"),
+        };
+        assert_eq!(reopened.status.as_deref(), Some("loads=2"));
+
+        req_tx
+            .send(Req::Search {
+                seq: 7,
+                needle: "x".into(),
+            })
+            .unwrap();
+        match rep_rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+            Rep::Searched {
+                seq: 7,
+                result,
+                status,
+            } => {
+                assert!(result.unwrap().is_empty());
+                assert_eq!(status.as_deref(), Some("loads=2"));
+            }
+            _ => panic!("expected search reply"),
+        }
+
+        drop(req_tx);
+        handle.join().unwrap();
     }
 }
