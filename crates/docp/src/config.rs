@@ -18,6 +18,11 @@
 //!
 //! [layout]
 //! max_width = 110            # clamp of the text column width in cells
+//!
+//! [typst]
+//! font_paths = []            # extra font directories or files for Typst
+//! package_paths = []         # local Typst package cache directories
+//! root = "/path/to/docs"     # optional root Typst resolves paths from
 //! ```
 
 use anyhow::{Context, Result};
@@ -30,6 +35,7 @@ pub struct Config {
     pub theme: ThemeSection,
     pub fonts: FontsSection,
     pub layout: LayoutSection,
+    pub typst: TypstSection,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -60,6 +66,19 @@ impl Default for LayoutSection {
     fn default() -> Self {
         Self { max_width: 110 }
     }
+}
+
+/// Typst-specific search paths. All empty by default, so a config written
+/// before this section existed parses unchanged.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TypstSection {
+    /// Extra font directories (or single font files) made available to Typst.
+    pub font_paths: Vec<PathBuf>,
+    /// Local Typst package cache directories.
+    pub package_paths: Vec<PathBuf>,
+    /// Root directory Typst resolves absolute paths against.
+    pub root: Option<PathBuf>,
 }
 
 impl Config {
@@ -186,6 +205,51 @@ max_width = 90
         let c: Config = toml::from_str("").unwrap();
         assert_eq!(c.layout.max_width, 110);
         assert!(c.theme.name.is_none());
+        assert!(c.typst.font_paths.is_empty());
+        assert!(c.typst.package_paths.is_empty());
+        assert!(c.typst.root.is_none());
+    }
+
+    #[test]
+    fn parses_typst_section() {
+        let c: Config = toml::from_str(
+            r#"
+[typst]
+font_paths = ["/tmp/fonts", "/tmp/extra.ttf"]
+package_paths = ["/tmp/typst-packages"]
+root = "/tmp/docs"
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            c.typst.font_paths,
+            vec![PathBuf::from("/tmp/fonts"), PathBuf::from("/tmp/extra.ttf")]
+        );
+        assert_eq!(
+            c.typst.package_paths,
+            vec![PathBuf::from("/tmp/typst-packages")]
+        );
+        assert_eq!(c.typst.root, Some(PathBuf::from("/tmp/docs")));
+        // Other sections keep their defaults.
+        assert_eq!(c.layout.max_width, 110);
+    }
+
+    #[test]
+    fn config_without_typst_section_still_parses() {
+        let c: Config = toml::from_str(
+            r#"
+[theme]
+name = "dark"
+
+[layout]
+max_width = 90
+"#,
+        )
+        .unwrap();
+        assert_eq!(c.theme.name.as_deref(), Some("dark"));
+        assert_eq!(c.layout.max_width, 90);
+        assert!(c.typst.font_paths.is_empty());
+        assert!(c.typst.root.is_none());
     }
 
     #[test]

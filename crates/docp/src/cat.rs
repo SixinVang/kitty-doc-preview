@@ -1,5 +1,5 @@
 //! Non-interactive output: markdown as styled text (images noted inline),
-//! images as kitty graphics with fixed width, PDFs not yet.
+//! images as kitty graphics with fixed width, PDFs and Typst not yet.
 
 use crate::caps::{Caps, Kind};
 use crate::links;
@@ -16,7 +16,17 @@ pub fn run(file: &Path, kind: Kind, caps: &Caps, theme: &Theme, max_width: usize
         Kind::Markdown => markdown(file, caps, theme, max_width),
         Kind::Image => image(file, caps),
         Kind::Pdf => anyhow::bail!("pdf text output needs the text layer (M3)"),
+        Kind::Typst => typst(file),
     }
+}
+
+/// Typst has no text extraction path yet; fail loudly instead of printing
+/// the source as if it were the rendered document.
+fn typst(file: &Path) -> Result<()> {
+    anyhow::bail!(
+        "typst text output not yet wired; cannot print {}",
+        file.display()
+    )
 }
 
 fn markdown(file: &Path, caps: &Caps, theme: &Theme, max_width: usize) -> Result<()> {

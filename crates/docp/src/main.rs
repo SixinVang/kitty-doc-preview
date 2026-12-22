@@ -13,6 +13,7 @@ mod pagedview;
 mod screen;
 mod search;
 mod srcmap;
+mod typstview;
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
@@ -25,7 +26,7 @@ use std::path::PathBuf;
 #[command(
     name = "docp",
     version,
-    about = "Preview PDFs, images, Markdown and reStructuredText in kitty-graphics terminals (Rex)"
+    about = "Preview PDFs, images, Markdown, reStructuredText and Typst in kitty-graphics terminals (Rex)"
 )]
 struct Cli {
     /// File to preview
@@ -63,19 +64,19 @@ struct Cli {
     /// Render to stdout instead of the alternate screen (no interactivity)
     #[arg(long)]
     cat: bool,
-    /// PDF page to start on (1-based)
+    /// PDF or Typst page to start on (1-based)
     #[arg(long, value_name = "N")]
     page: Option<usize>,
-    /// Flow-document source line to scroll to (1-based)
+    /// Source line to scroll to (1-based; Markdown/reStructuredText and Typst)
     #[arg(long, value_name = "N")]
     line: Option<usize>,
-    /// Tint every match of TEXT on open (PDF and Markdown)
+    /// Tint every match of TEXT on open (PDF, Markdown and Typst)
     #[arg(long, value_name = "TEXT")]
     highlight: Option<String>,
-    /// Unix socket for editor scroll sync (Markdown/reStructuredText only)
+    /// Unix socket for editor scroll sync (Markdown/reStructuredText and Typst)
     #[arg(long, value_name = "PATH")]
     ipc: Option<PathBuf>,
-    /// Unix socket for agent control (goto/highlight/state, PDF and flow documents)
+    /// Unix socket for agent control (goto/highlight/state, PDF, flow documents and Typst)
     #[arg(long, value_name = "PATH")]
     control: Option<PathBuf>,
     #[command(subcommand)]
@@ -251,20 +252,28 @@ fn main() -> Result<()> {
 
     let theme = resolve_theme(config.theme.name.as_deref(), &caps)?;
     let kind = caps::kind(&file);
-    if cli.ipc.is_some() && kind != caps::Kind::Markdown {
-        bail!("--ipc (editor scroll sync) is only supported for Markdown/reStructuredText previews");
+    // Markdown/reStructuredText are the flow documents: line-addressed.
+    // Typst is line-addressed too, and also has pages.
+    let flow = matches!(kind, caps::Kind::Markdown | caps::Kind::Typst);
+    let paged = matches!(kind, caps::Kind::Pdf | caps::Kind::Typst);
+    if cli.ipc.is_some() && !flow {
+        bail!(
+            "--ipc (editor scroll sync) is only supported for Markdown/reStructuredText and Typst previews"
+        );
     }
-    if cli.line.is_some() && kind != caps::Kind::Markdown {
-        bail!("--line is only supported for Markdown/reStructuredText previews; use --page for PDFs");
+    if cli.line.is_some() && !flow {
+        bail!(
+            "--line is only supported for Markdown/reStructuredText and Typst previews; use --page for PDFs"
+        );
     }
-    if cli.page.is_some() && kind != caps::Kind::Pdf {
-        bail!("--page is only supported for PDF previews; use --line for Markdown");
+    if cli.page.is_some() && !paged {
+        bail!("--page is only supported for PDF and Typst previews; use --line for Markdown");
     }
     if cli.highlight.is_some() && kind == caps::Kind::Image {
-        bail!("--highlight is only supported for flow-document and PDF previews");
+        bail!("--highlight is only supported for flow-document, PDF and Typst previews");
     }
     if cli.control.is_some() && kind == caps::Kind::Image {
-        bail!("--control is only supported for flow-document and PDF previews");
+        bail!("--control is only supported for flow-document, PDF and Typst previews");
     }
     if cli.cat || !std::io::stdout().is_terminal() {
         if cli.ipc.is_some() || cli.control.is_some() || cli.highlight.is_some() {
@@ -299,6 +308,18 @@ fn main() -> Result<()> {
                 highlight: cli.highlight.as_deref(),
                 ipc: cli.ipc.as_deref(),
                 control: cli.control.as_deref(),
+            },
+        ),
+        caps::Kind::Typst => typstview::run(
+            &file,
+            caps,
+            theme,
+            typstview::Options {
+                page: cli.page,
+                line: cli.line,
+                highlight: cli.highlight.clone(),
+                ipc: cli.ipc.clone(),
+                control: cli.control.clone(),
             },
         ),
     }

@@ -282,6 +282,7 @@ pub enum Kind {
     Image,
     Markdown,
     Pdf,
+    Typst,
 }
 
 pub fn kind(path: &std::path::Path) -> Kind {
@@ -293,6 +294,7 @@ pub fn kind(path: &std::path::Path) -> Kind {
     {
         Some("md" | "markdown" | "mdx" | "mdown" | "mkd" | "rst" | "rest") => Kind::Markdown,
         Some("pdf") => Kind::Pdf,
+        Some("typ") => Kind::Typst,
         _ => Kind::Image,
     }
 }
@@ -326,6 +328,14 @@ mod tests {
     fn rst_is_a_flow_document() {
         assert_eq!(kind(std::path::Path::new("a.rst")), Kind::Markdown);
         assert_eq!(kind(std::path::Path::new("a.REST")), Kind::Markdown);
+    }
+
+    #[test]
+    fn typ_is_a_typst_document() {
+        assert_eq!(kind(std::path::Path::new("a.typ")), Kind::Typst);
+        assert_eq!(kind(std::path::Path::new("a.TYP")), Kind::Typst);
+        // Anything unknown still falls back to the image path.
+        assert_eq!(kind(std::path::Path::new("a.png")), Kind::Image);
     }
 
     #[test]

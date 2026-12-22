@@ -1,5 +1,7 @@
--- docp.nvim: live docp Markdown/reStructuredText preview in a Rex split, with
--- bidirectional scroll sync. The preview is the IPC server; this plugin is the client.
+-- docp.nvim: live docp Markdown/reStructuredText/Typst preview in a Rex split,
+-- with bidirectional scroll sync. The preview is the IPC server; this plugin is
+-- the client. Any file extension docp previews works; `.typ` buffers use the
+-- same line-addressed sync messages as Markdown.
 --
 -- Preview -> editor: {"v":1,"type":"ready"} / {"v":1,"type":"top","line":N}
 -- Editor -> preview: {"v":1,"type":"sync","line":N} / {"v":1,"type":"close"}
